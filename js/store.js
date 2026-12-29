@@ -65,6 +65,7 @@
             display_name: typeof u.display_name === 'string' ? u.display_name : '',
             mail: typeof u.mail === 'string' ? u.mail : '',
             roles: roles,
+            groupSpns: Array.isArray(u.groupSpns) ? u.groupSpns : undefined,
             token: typeof u.token === 'string' ? u.token : '',
             authMethod: u.authMethod === 'passkey' ? 'passkey' : 'sso'
           };

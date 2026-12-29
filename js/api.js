@@ -49,7 +49,8 @@
       return getConfig().apiUrl() + path;
     },
 
-    _request: function (method, path, body, bearer) {
+    _request: function (method, path, body, bearer, signal) {
+      if (signal) return this._doRequest(method, path, body, bearer, signal);
       var dedup = method === 'GET' && bearer === undefined;
       if (dedup) {
         // Key on the session epoch too: identical GETs from DIFFERENT
@@ -69,7 +70,7 @@
       return this._doRequest(method, path, body, bearer);
     },
 
-    _doRequest: async function (method, path, body, bearer) {
+    _doRequest: async function (method, path, body, bearer, signal) {
       var headers = { 'Accept': 'application/json' };
       var u = global.Store && global.Store.user;
       var token = bearer || (u && u.token);
@@ -79,6 +80,7 @@
         headers: headers,
         credentials: 'include'
       };
+      if (signal) init.signal = signal;
       if (body !== undefined) {
         headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(body);

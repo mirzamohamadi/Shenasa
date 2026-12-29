@@ -1711,6 +1711,52 @@ async function main() {
       return dom;
     }
 
+    await test('Native roles, service outage, direct navigation and identity refresh', async () => {
+      const dom = makeDom([]);
+      const w = dom.window;
+      try {
+        await sleep(20);
+        w.SHENASA_RBAC = true;
+        const config = w.SHENASA_CONFIG;
+        config.adminGroups = ['admins@local'];
+        config.groupRoles = {
+          'help@local': {role:'Desk', sections:['users']},
+          'branch@local': {role:'Branch', sections:['groups', 'users']}
+        };
+        let groups = ['help@local', 'branch@local'];
+        let probes = 0;
+        w.Api._request = async (method, path) => {
+          if (path === '/shenasa/me') { probes++; throw Error('offline'); }
+          assert(path === '/self', 'identity from Kanidm');
+          return {youare:{attrs:{memberof:groups}}};
+        };
+        const root = () => w.document.getElementById('view');
+        w.history.replaceState(null, '', '#/settings');
+        await w.App.route();
+        assertIncludes(root().textContent, 'Desk', 'fallback retains roles');
+        assert(w.document.querySelectorAll('.nav-list a[href="#/users"]').length === 1, 'deduped');
+        assert(!w.document.querySelector('.nav-list a[href="#/settings"]'), 'blocked direct route');
+        config.rbacMode = 'kanidm-native';
+        groups = ['admins@other'];
+        await w.App.route();
+        assertIncludes(root().textContent, 'No role assigned', 'exact SPN');
+        groups = ['admins@local'];
+        w.Pages.settings = el => { el.textContent = 'Admin page'; };
+        await w.App.route();
+        assertIncludes(root().textContent, 'Admin page', 'native admin');
+        assert(probes === 1, 'native mode skips service');
+        groups = ['help@local'];
+        w.history.replaceState(null, '', '#/users');
+        w.Pages.users = el => { el.textContent = 'Kanidm users'; };
+        await w.App.route();
+        assertIncludes(root().textContent, 'Kanidm users', 'native route');
+        config.rbacMode = 'access-service';
+        w.Api._request = async () => ({admin:false, roles:[], allow:[]});
+        await w.App.route();
+        assertIncludes(root().textContent, 'No role assigned', 'valid denial respected');
+      } finally { dom.window.close(); }
+    });
+
     await test('Shenasa role validation, union and default denial', () => {
       const {resolve,validate}=require('../deploy/rbac/server');
       const rules=[{role:'Support',group:'help@local',allow:['users','reset']},

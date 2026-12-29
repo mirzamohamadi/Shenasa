@@ -42,7 +42,8 @@
   // Navigation definition (RBAC-gated UI only; server enforces real authZ)
   // ----------------------------------------------------------------------
   function navItems(access) {
-    if (access && !access.admin) return global.ShenasaAccess.menu(access);
+    if (access && !access.admin) return access.native ?
+      global.ShenasaAccess.nativeMenu(access) : global.ShenasaAccess.menu(access);
     // Only pages backed by REAL Kanidm 1.10 endpoints are listed. Kanidm
     // has no REST API for reading the audit log, invitations, or managing
     // other sessions — dead menu items for them were removed.
@@ -61,7 +62,8 @@
       { hash: '#/profile', label: t('nav.profile'), show: true },
       { hash: '#/settings', label: t('nav.settings'), show: true }
     ];
-    if (access && access.admin) items.splice(3, 0, {hash:'#/access',label:'Shenasa access',show:true});
+    if (access && access.native && access.admin) items.forEach(function (item) { item.show = true; });
+    if (access && access.admin && !access.native) items.splice(3, 0, {hash:'#/access',label:'Shenasa access',show:true});
     return items;
   }
 
@@ -325,22 +327,34 @@
     var access = null;
     if (global.SHENASA_RBAC) {
       var current = _routeEpoch;
+      var accessEpoch = global.Store.sessionEpoch;
       try {
         access = await global.ShenasaAccess.load();
         if (!access || typeof access.admin !== 'boolean' || !Array.isArray(access.allow)) throw Error('Invalid access response');
       } catch (e) {
         if (current !== _routeEpoch) return;
-        renderShell({admin:false,allow:[]});
-        view().innerHTML = global.Ui.emptyState('Unable to verify Shenasa access', e.message);
-        return;
+        access = await global.ShenasaAccess.nativeAccess();
+        access.fallback = true;
       }
-      if (current !== _routeEpoch || !global.Store.isSignedIn()) return;
+      if (current !== _routeEpoch || accessEpoch !== global.Store.sessionEpoch || !global.Store.isSignedIn()) return;
     }
     renderShell(access);
     var main = doc().getElementById('view');
     main.removeAttribute('data-page');
-    if (access && !access.admin) return global.ShenasaAccess.limited(main, access, seg[0]);
-    if (access && seg[0] === 'access') return global.ShenasaAccess.manage(main);
+    if (access) {
+      var note = doc().createElement('p');
+      note.className = 'access-boundary';
+      note.textContent = (access.native ? (access.fallback ? 'Access service offline · Kanidm native' : 'Kanidm native') :
+        'Access service') + ' — Navigation is for convenience. Kanidm ACLs and ACPs enforce data access.';
+      doc().querySelector('.sidebar').appendChild(note);
+      if (access.native) {
+        if (!access.admin && !access.allow.includes(seg[0])) return global.ShenasaAccess.overview(main, access);
+        if (seg[0] === 'access') return void global.Pages.dashboard(main);
+      } else {
+        if (!access.admin) return global.ShenasaAccess.limited(main, access, seg[0]);
+        if (seg[0] === 'access') return global.ShenasaAccess.manage(main);
+      }
+    }
 
     switch (seg[0]) {
       case '':

@@ -280,5 +280,81 @@
       };
     } catch(e) {root.innerHTML=w.Ui.emptyState('Access unavailable',e.message);}
   }
-  w.ShenasaAccess={load:function(){return request('me');},menu:menu,manage:manage,limited:limited};
+  // These rules choose navigation only. Kanidm evaluates every directory request.
+  function fromGroups(groups, config) {
+    const normalize = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
+    const memberships = new Set((Array.isArray(groups) ? groups : []).map(normalize).filter(Boolean));
+    const matches = group => memberships.has(normalize(group));
+    const admins = config.adminGroups || [];
+    const admin = Array.isArray(admins) && admins.some(matches);
+    const roles = new Set();
+    const allow = new Set();
+    for (const [group, rule] of Object.entries(config.groupRoles || {})) {
+      if (!matches(group) || !rule || !Array.isArray(rule.sections)) continue;
+      if (typeof rule.role === 'string') roles.add(rule.role);
+      for (const id of rule.sections) {
+        if (typeof id === 'string' && Object.hasOwn(sections, id)) {
+          allow.add(id === 'services' ? 'svcaccounts' : id);
+        }
+        if (id === 'svcaccounts') allow.add(id);
+      }
+    }
+    return {native:true, admin, roles:[...roles], allow:[...allow]};
+  }
+
+  async function timedGet(path) {
+    const controller = new AbortController();
+    const timer = w.setTimeout(() => controller.abort(), 4500);
+    try {
+      return await w.Api._request('GET', path, undefined, undefined, controller.signal);
+    } finally {
+      w.clearTimeout(timer);
+    }
+  }
+
+  async function nativeAccess() {
+    const config = w.SHENASA_CONFIG || {};
+    const claims = w.Store.user && w.Store.user.groupSpns;
+    try {
+      const self = await timedGet('/self');
+      const entry = self && (self.youare || self);
+      if (!entry || !entry.attrs) throw Error('Missing identity');
+      const groups = entry.attrs.memberof;
+      return fromGroups(groups === undefined ? claims : groups, config);
+    } catch (error) {
+      if (error.status !== 401 && error.status !== 403 && Array.isArray(claims)) {
+        return fromGroups(claims, config);
+      }
+      return {...fromGroups([], config), identityUnavailable:true};
+    }
+  }
+
+  async function load() {
+    if ((w.SHENASA_CONFIG || {}).rbacMode === 'kanidm-native') return nativeAccess();
+    const result = await timedGet('/shenasa/me');
+    if (!result || typeof result.admin !== 'boolean' || !Array.isArray(result.allow) ||
+        !Array.isArray(result.roles) || !result.roles.every(role => typeof role === 'string') ||
+        !result.allow.every(id => typeof id === 'string')) throw Error('Invalid role response');
+    return {admin:result.admin, roles:result.roles, allow:result.allow};
+  }
+
+  function overview(root, access) {
+    const title = access.identityUnavailable ? 'Identity unavailable' :
+      access.allow.length ? access.roles.join(' · ') || 'My access' : 'No role assigned';
+    const links = nativeMenu(access).slice(1).map(item =>
+      '<a class="btn" href="'+esc(item.hash)+'">'+esc(item.label)+'</a>').join(' ');
+    root.innerHTML = '<section class="card"><h1 class="page-title">'+esc(title)+'</h1>'+
+      (links || '<p>Check your Kanidm group membership with your administrator.</p>')+
+      '<button class="btn btn-ghost" type="button" data-retry>Refresh access</button></section>';
+    root.querySelector('[data-retry]').onclick = () => w.App.route();
+  }
+
+  function nativeMenu(access) {
+    return ['dashboard', ...access.allow].map(id => ({
+      hash:'#/'+id, label:id === 'dashboard' ? 'My access' :
+        sections[id === 'svcaccounts' ? 'services' : id], show:true
+    }));
+  }
+
+  w.ShenasaAccess={load, nativeAccess, fromGroups, nativeMenu, overview, menu, manage, limited};
 })(typeof window !== 'undefined' ? window : globalThis);

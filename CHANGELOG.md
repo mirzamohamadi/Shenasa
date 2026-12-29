@@ -4,6 +4,15 @@ All notable changes to Shenasa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - 2026-12-29
+
+### Native Kanidm navigation and glass theme
+
+- Added optional direct Kanidm group navigation, exact SPN mapping, service outage fallback and an explicit no-role view.
+- Retained single-origin rules and the service editor. Static installations remain opt-in for RBAC.
+- Refreshed light, dark and mobile layouts with offline glass surfaces, focus indicators and reduced-transparency support.
+- See [upgrade notes](docs/UPGRADE-RBAC.fa.md) and [role configuration](deploy/rbac/README.md).
+
 ## [1.5.1] - 2026-12-29
 
 - Added per-directory read-only and custom roles with separate UUID filters for visibility and changes.
@@ -769,7 +778,8 @@ Initial development snapshot (pre-public; never tagged).
 - Documentation: README, deploy two-phase guide, SECURITY, CONTRIBUTING,
   OpenAPI reference, go-live checklist, MIT license.
 
-[Unreleased]: https://github.com/mirzamohamadi/shenasa/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/mirzamohamadi/shenasa/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/mirzamohamadi/Shenasa/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/mirzamohamadi/Shenasa/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/mirzamohamadi/Shenasa/compare/v1.3.0...v1.5.0
 [1.1.0]: https://github.com/mirzamohamadi/shenasa/compare/v1.0.0...v1.1.0

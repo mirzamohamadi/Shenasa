@@ -251,6 +251,7 @@
         display_name: claims.displayname || claims.name || claims.preferred_username || '',
         mail: claims.email || '',
         roles: global.Store.rolesFromGroups(claims.groups || []),
+        groupSpns: Array.isArray(claims.groups) ? claims.groups : [],
         token: '',
         authMethod: 'sso'
       };
@@ -268,6 +269,7 @@
             display_name: global.Api.attr(self, 'displayname') || fallback.display_name,
             mail: global.Api.attr(self, 'mail') || fallback.mail,
             roles: selfRoles.length ? selfRoles : fallback.roles,
+            groupSpns: fallback.groupSpns,
             token: '',
             authMethod: 'sso'
           });

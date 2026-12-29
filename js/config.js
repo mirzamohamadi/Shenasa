@@ -17,7 +17,12 @@
 (function (global) {
   'use strict';
 
+  var deployment = global.SHENASA_RBAC_CONFIG || {};
   var DEFAULTS = {
+    // Deployment-only. URL and local storage cannot change the role map.
+    rbacMode: deployment.rbacMode || 'access-service',
+    adminGroups: deployment.adminGroups || [],
+    groupRoles: deployment.groupRoles || {},
     // Base URL of the Kanidm REST API. MUST end in /v1.
     apiUrl: 'https://idm.example.com/v1',
     // Public OIDC client (Authorization Code + PKCE, no secret).

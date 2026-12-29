@@ -1,7 +1,7 @@
-name: Publish Shenasa 1.5.1
+name: Publish Shenasa 1.6.0
 on:
   push:
-    tags: ['v1.5.1']
+    tags: ['v1.6.0']
 permissions:
   contents: write
 jobs:
@@ -20,4 +20,4 @@ jobs:
           archive="shenasa-admin-$GITHUB_REF_NAME.zip"
           git archive --format=zip --prefix="Shenasa-$GITHUB_REF_NAME/" -o "$archive" HEAD
           sha256sum "$archive" > "$archive.sha256"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Shenasa 1.5.1 — Granular group permissions" --notes-file docs/RELEASE-NOTES-v1.5.1.md "$archive" "$archive.sha256"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Shenasa 1.6.0 — Native Kanidm navigation and Glass UI" --notes-file docs/RELEASE-NOTES-v1.6.0.md "$archive" "$archive.sha256"
