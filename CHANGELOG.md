@@ -4,6 +4,12 @@ All notable changes to Shenasa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.5.1] - 2026-12-29
+
+- Added per-directory read-only and custom roles with separate UUID filters for visibility and changes.
+- Enforced exclusions across delegated roles, group member lists, reports and recycled entries.
+- Added selective field access, scoped editing and recovery, and [upgrade guidance](docs/RELEASE-NOTES-v1.5.1.md).
+
 ## [1.5.0] - 2026-12-29
 
 - Added an optional server-backed Shenasa access manager with group roles, directory views and delegated recovery.
@@ -763,7 +769,8 @@ Initial development snapshot (pre-public; never tagged).
 - Documentation: README, deploy two-phase guide, SECURITY, CONTRIBUTING,
   OpenAPI reference, go-live checklist, MIT license.
 
-[Unreleased]: https://github.com/mirzamohamadi/shenasa/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/mirzamohamadi/shenasa/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/mirzamohamadi/Shenasa/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/mirzamohamadi/Shenasa/compare/v1.3.0...v1.5.0
 [1.1.0]: https://github.com/mirzamohamadi/shenasa/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/mirzamohamadi/shenasa/releases/tag/v1.0.0

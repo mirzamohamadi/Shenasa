@@ -1,10 +1,10 @@
 # Shenasa — Admin UI for Kanidm
 
-**New in 1.5** · [Release notes](docs/RELEASE-NOTES-v1.5.0.md) · [Shenasa access setup (Persian)](deploy/rbac/README.fa.md)
+**New in 1.5.1** · [Release notes](docs/RELEASE-NOTES-v1.5.1.md) · [Shenasa access setup (Persian)](deploy/rbac/README.fa.md)
 
 Group-based delegation requires the optional server and Caddy configuration. Static-only installations retain the existing Kanidm access model.
 
-[![Release](https://img.shields.io/badge/release-v1.5.0-blue)](https://github.com/mirzamohamadi/shenasa/releases)
+[![Release](https://img.shields.io/badge/release-v1.5.1-blue)](https://github.com/mirzamohamadi/shenasa/releases)
 [![Kanidm compatibility](https://img.shields.io/badge/Kanidm-1.10.x%20%7C%201.11.x%20%7C%201.12.x-blueviolet)](#compatibility)
 [![CI](https://github.com/mirzamohamadi/shenasa/actions/workflows/ci.yml/badge.svg)](https://github.com/mirzamohamadi/shenasa/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -33,7 +33,7 @@ Kanidm server** through its REST/OIDC/WebAuthn endpoints.
 
 ## Compatibility
 
-**Shenasa v1.5.0 supports Kanidm server `1.10.x`, `1.11.x`, and `1.12.x`** — verified
+**Shenasa v1.5.1 supports Kanidm server `1.10.x`, `1.11.x`, and `1.12.x`** — verified
 by diffing the v1.10.5, v1.11.0, and v1.12.4 source trees. The deploy layer pins
 `kanidm/server:1.11.0` by default; `1.10.5` and `1.12.4` are verified alternatives (see
 `deploy/README.md`). `deploy/setup.sh` refuses to ever
@@ -42,11 +42,11 @@ Kanidm migrations are one-way.
 
 | Shenasa | Kanidm server | Status |
 | --- | --- | --- |
-| **v1.5.0** | **1.10.x** (recommended **1.10.5**) | ✅ Supported — every endpoint, auth flow, builtin ACP and error path the UI touches is source-verified against the Kanidm **v1.10.5** tree |
-| **v1.5.0** | **1.11.x** (verified **1.11.0**) | ✅ Supported — the `/v1` route sets of 1.10.5 and 1.11.0 are **identical** (98/98 `/v1` paths); dl15 builtin ACPs are additive-only vs dl14 |
-| **v1.5.0** | **1.12.x** (verified **1.12.4**) | ✅ Supported — `/v1` route set is identical to 1.11.0; additive SCIM Feature/Message endpoints and account-policy / service-account surfaces verified against `v1.12.4` |
-| v1.5.0 | ≤ 1.9.x | ❌ Unsupported — earlier servers lack parts of the 1.10+ REST/auth surface this UI relies on |
-| v1.5.0 | ≥ 1.13.x | ⚠️ Unverified — future series; use *at your own risk* until a Shenasa release states support |
+| **v1.5.1** | **1.10.x** (recommended **1.10.5**) | ✅ Supported — every endpoint, auth flow, builtin ACP and error path the UI touches is source-verified against the Kanidm **v1.10.5** tree |
+| **v1.5.1** | **1.11.x** (verified **1.11.0**) | ✅ Supported — the `/v1` route sets of 1.10.5 and 1.11.0 are **identical** (98/98 `/v1` paths); dl15 builtin ACPs are additive-only vs dl14 |
+| **v1.5.1** | **1.12.x** (verified **1.12.4**) | ✅ Supported — `/v1` route set is identical to 1.11.0; additive SCIM Feature/Message endpoints and account-policy / service-account surfaces verified against `v1.12.4` |
+| v1.5.1 | ≤ 1.9.x | ❌ Unsupported — earlier servers lack parts of the 1.10+ REST/auth surface this UI relies on |
+| v1.5.1 | ≥ 1.13.x | ⚠️ Unverified — future series; use *at your own risk* until a Shenasa release states support |
 
 Notes:
 

@@ -1744,6 +1744,38 @@ async function main() {
       dom.window.close();
     });
 
+    await test('Access editor selects exclusions and clears write permissions on a read-only downgrade', async () => {
+      const dom=makeDom(['idm_admins']);
+      const w=dom.window;
+      await sleep(20);
+      const root=w.document.getElementById('view');
+      const uuid='11111111-2222-3333-4444-555555555555';
+      let payload;
+      w.Api.listGroups=async()=>[{attrs:{spn:['help@local']}}];
+      w.Api.listPeople=async()=>[{attrs:{name:['sam'],uuid:[uuid]}}];
+      w.Api._request=async(method,path,body)=>{
+        if(method==='POST') payload=body;
+        return {admins:['admin@local'],version:'1',rules:[{group:'help@local',role:'Support',allow:['users','reset']}]};
+      };
+      w.Ui.confirmDialog=(message,ok)=>ok();
+      await w.ShenasaAccess.manage(root);
+      root.querySelector('[data-edit]').click();
+      const row=root.querySelector('[data-resource="users"]');
+      const level=row.querySelector('[data-level]'),mode=row.querySelector('[data-mode]');
+      assertEq(level.value,'custom','original grants');
+      level.value='read';level.onchange();
+      mode.value='except';mode.onchange();
+      await row.querySelector('[data-choose]').onclick();
+      w.document.querySelector('.access-picker input').click();
+      w.document.querySelector('[data-apply]').click();
+      root.querySelector('form').requestSubmit();
+      assertEq(payload.rules[0].allow.join(','),'users','read only');
+      assertEq(payload.rules[0].scope.users.mode,'except','excluded records');
+      assertEq(payload.rules[0].scope.users.ids[0],uuid,'UUID selection');
+      await sleep(30);
+      dom.window.close();
+    });
+
     await test('Policies review, assign and verify only explicit fields with policy permission', async () => {
       const dom = makeDom(['idm_account_policy_admins']);
       await sleep(20);

@@ -561,3 +561,25 @@ button.topbar-scope-btn:disabled { opacity: 0.65; cursor: wait; }
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 .term-ws-url { flex: 1; min-width: 240px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+/* Delegated access editor */
+.access-layout { display:grid; grid-template-columns:minmax(210px, 1fr) minmax(0, 2.8fr); gap:20px; align-items:start; }
+.access-layout [hidden] { display:none; }
+.access-layout aside .card + .card { margin-top:16px; }
+.access-role { display:block; text-align:start; width:100%; border:1px solid var(--border); border-radius:var(--radius); background:var(--bg-raised); color:var(--text); padding:12px; margin-top:10px; cursor:pointer; font:inherit; overflow-wrap:anywhere; }
+.access-role:hover,.access-role[aria-pressed=true] { border-color:var(--accent); background:var(--accent-soft); }
+.access-role small,.access-checks small,.access-detail small { display:block; color:var(--text-muted); margin-top:4px; overflow-wrap:anywhere; }
+.access-row { border-top:1px solid var(--border); padding:14px 0; }
+.access-line { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+.access-line > :first-child { flex:1; min-width:118px; }
+.access-line .input { width:180px; max-width:100%; }
+.access-line + .access-line,.access-row .access-checks { margin-top:12px; }
+.access-checks { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.access-checks label,.access-picker label { cursor:pointer; font-size:14px; }
+.access-checks input[type=checkbox],.access-picker input { accent-color:var(--accent); }
+.access-picker { max-height:42vh; overflow:auto; }
+.access-picker label { display:block; padding:9px; overflow-wrap:anywhere; border-bottom:1px solid var(--border); }
+.access-picker label:hover { background:var(--accent-soft); }
+.access-detail { min-width:0; overflow-wrap:anywhere; }
+.confirm-msg { white-space:pre-line; }
+@media(max-width:850px) { .access-layout,.access-checks { grid-template-columns:minmax(0,1fr); } }
