@@ -25,22 +25,9 @@ source tree of the target release — routes
   idle sign-out, QR service-desk flows, CSV import/export, hardened
   deploy layer, 40/40 self-tests.
 
-## Shipped — v1.3.0 (2026-08-17)
+## Next — v1.0.x patches
 
-Public tag after v1.1.0. Includes operations-at-scale, lifecycle depth,
-and the Apps create/hardening work.
-
-- Connection URL allow-list; dev-server path lock-down.
-- Apps create: live type note, auto `oauth2_rs_origin` PATCH, hash to
-  `#/apps/{id}`, one-shot secret modal after basic create.
-- Service-account token dialog labels; report CSV newlines; mail purge;
-  CSV row cap; malformed-`%` routes.
-- Operator docs: `docs/USER-GUIDE.md` rewritten for every page;
-  `docs/APPS.md` added.
-
-## Next — patches after v1.3.0
-
-- Field feedback from the first v1.3.0 deployments; a11y/wording polish.
+- Field feedback from the first public deployments; a11y/wording polish.
 - Track upstream 1.10.x/1.11.x patch releases; re-verify the matrix on
   each and extend `SUPPORTED_KANIDM` accordingly.
 
@@ -127,12 +114,57 @@ v1.3.0.
   `shenasa-admin-<tag>.zip` + `.sha256` to every tag release and publishes
   the UI image to GHCR with semver tags (from the v1.1 leftovers).
 
-## v2.0 — "Next platform" (long-term, upstream-gated)
+## v1.3.2 — hardening patch (shipped 2026-10-25)
 
-Starts only when Kanidm **1.12 stable** ships; every item requires the
-upstream feature to be *stable*, not dev-flagged.
+✅ **Status: shipped as v1.3.2.** Full audit report in
+`docs/security-audit-1.3.1.md`; the full list is in CHANGELOG `[1.3.2]`.
+Highlights: `?apiUrl=` query override restricted to the deployment's
+registrable domain (+ a login-page banner), OIDC `azp` + clock-skew
+enforcement, `?error=` callback surfacing, session-epoch-keyed GET
+de-duplication, container hardening (`no-new-privileges`, minimal caps,
+upstream healthcheck), secrets out of argv in the deploy scripts, and the
+**Splunk log-shipping deploy templates** (`deploy/splunk/`).
 
-- **Sync/SCIM clients UI** when the sync API stabilises.
+## v1.4 — "Splunk & reporting" (next minor)
+
+Deploy-layer work only — the UI stays dependency-free and talks to no SIEM
+directly (the browser must never hold a Splunk HEC token).
+
+- **Splunk deploy templates** — moved from v1.3.2's early draft into a
+  supported, documented deliverable: collector config for journald
+  (systemd) AND container logs, OTLP trace forwarding (`otel_grpc_url`) to
+  Splunk, index/sourcetype guidance, and example saved searches for
+  sign-in failures, admin actions, and OAuth2 client changes.
+- **Reporting cookbook**: dashboard/alert definitions (Splunk SPL) shipped
+  as templates under `deploy/splunk/`, so organisations get professional
+  reporting without any runtime coupling.
+- **CI server matrix extension**: run the integration suite against the
+  newest verified Kanidm release on every commit (upstream cadence is
+  quarterly — 1.12 expected ~November 2026).
+
+## v2.0 — "Next platform" (upstream-gated)
+
+Verified state (October 2026): Kanidm stable is **1.11.2**; **1.12 has not
+shipped yet** (quarterly cadence, expected ~November 2026). The two
+headline items are gated on what upstream ships:
+
+- **Active Directory sync**: `kanidm-ldap-sync` needs RFC4533, which AD
+  does not implement (AD offers DirSync instead); OpenLDAP / 389DS / FreeIPA
+  are supported today. AD's `unicodePwd` is not LDAP-readable, so password
+  continuity is NOT possible upstream (no write-back either). The planned
+  path is a **custom sync agent** (DirSync/`uSNChanged` → Kanidm
+  `POST /scim/v1/Sync`) shipped as an operational component, plus a **Sync
+  page in the UI** — the sync endpoints (`GET/POST /scim/v1/Sync`,
+  `/v1/sync_account*`) are already stable and un-flagged in 1.11.x, so the
+  UI page is not upstream-blocked and can land before 1.12.
+- **Linux hosts as identity consumers (MFA story)**: the official path is
+  `ssh_publickey` + `kanidm_ssh_authorizedkeys` (unixd-cached, works
+  offline) — ship validated `sshd_config` drop-in templates (before
+  `20-systemd-userdb.conf`, e.g. `10-kanidm.conf`) and host-enrolment docs.
+  ⚠️ **MFA for OS login / sudo / SSH is upstream-blocked**: the Kanidm PAM
+  provider only implements `Password` (upstream issue #1553); TOTP exists
+  only on web/LDAP credentials. Re-check per upstream release.
+- **Sync/SCIM clients UI** when the sync API stabilises further.
 - **Replication/cluster awareness** (status page per node) once server
   replication is stable (dev-flagged through 1.11).
 - **Cross-server version-adaptive feature flags**: the
@@ -146,10 +178,12 @@ each is re-verified per upstream release:
 
 | Want | Status upstream (1.10/1.11) |
 | --- | --- |
-| Audit log reading | no REST surface — use server journal/SIEM |
+| Audit log reading | no REST surface — use server journal/SIEM (`deploy/splunk/` ships it) |
 | Listing/revoking *other* sessions | no REST surface (only `/v1/self/_uat`) |
 | Manual recycle-bin purge | none — 7-day server schedule only |
-| SCIM import | 1.10/1.11: no stable admin REST surface |
+| AD sync via `kanidm-ldap-sync` | AD lacks RFC4533 (has DirSync); OpenLDAP/389DS/FreeIPA supported — custom agent planned for v2.0 |
+| AD password continuity | not possible upstream — `unicodePwd` is not LDAP-readable; no write-back |
+| MFA for OS login / sudo / SSH | upstream-blocked — Kanidm PAM implements `Password` only (issue #1553); SSH keys work today |
 
 ## Version-support policy
 

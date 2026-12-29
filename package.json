@@ -1,6 +1,6 @@
 {
   "name": "shenasa",
-  "version": "1.3.0",
+  "version": "1.5.0",
   "private": true,
   "description": "Shenasa — a modern administration UI for the Kanidm identity management server. Dependency-free static SPA, no build step.",
   "license": "MIT",
@@ -29,8 +29,8 @@
   "scripts": {
     "start": "node scripts/serve.js",
     "lint": "node scripts/check-syntax.js",
-    "test": "node test/smoke.test.js",
-    "check": "node scripts/check-syntax.js && node test/smoke.test.js"
+    "test": "node test/smoke.test.js && node --test test/access.test.js",
+    "check": "node scripts/check-syntax.js && npm test"
   },
   "engines": {
     "node": ">=18"

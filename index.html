@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="referrer" content="no-referrer"/>
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'"/>
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; base-uri 'self'; form-action 'self'"/>
   <!-- frame-ancestors is NOT valid in a <meta> CSP (browsers ignore it and
        log a warning); it is delivered as an HTTP header by the Caddy/nginx
        configs in deploy/. -->
@@ -38,6 +38,8 @@
   <script src="js/ui.js"></script>
   <script src="js/auth.js"></script>
   <script src="js/pages.js"></script>
+  <script src="js/console.js"></script>
+  <script src="js/access.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>

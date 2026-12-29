@@ -5,6 +5,7 @@
 #   bash deploy/setup.sh idm.example.com                    # single-origin
 #   bash deploy/setup.sh idm.example.com shenasa.example.com # two-domain
 #   bash deploy/setup.sh idm.example.com --seed             # + operator provisioning
+#   bash deploy/setup.sh idm.example.com --no-local-ca      # drop the quickstart CA
 #
 # What it does:
 #   1. prepares deploy/{out,tls,ui}
@@ -19,6 +20,9 @@
 #   7. optionally runs seed.sh
 #
 set -euo pipefail
+# Private by default: generated TLS keys, rendered configs, and the operator
+# password piped to seed.sh must not land world-readable.
+umask 077
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
@@ -30,9 +34,11 @@ need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
 DOMAIN=""
 UI_DOMAIN=""
 DO_SEED=0
+NO_LOCAL_CA=0
 for arg in "$@"; do
   case "$arg" in
     --seed) DO_SEED=1 ;;
+    --no-local-ca) NO_LOCAL_CA=1 ;;
     -h|--help)
       sed -n '2,22p' "$0"; exit 0 ;;
     *)
@@ -41,7 +47,7 @@ for arg in "$@"; do
       else die "unexpected argument: $arg"; fi ;;
   esac
 done
-[ -n "$DOMAIN" ] || die "usage: setup.sh <idm-domain> [ui-domain] [--seed]"
+[ -n "$DOMAIN" ] || die "usage: setup.sh <idm-domain> [ui-domain] [--seed] [--no-local-ca]"
 [ -z "$UI_DOMAIN" ] && UI_DOMAIN=$DOMAIN
 TWO_DOMAIN=0
 [ "$UI_DOMAIN" != "$DOMAIN" ] && TWO_DOMAIN=1
@@ -65,6 +71,13 @@ need sed
 mkdir -p "$SCRIPT_DIR/out" "$SCRIPT_DIR/tls" "$SCRIPT_DIR/ui"
 
 # --- TLS material ------------------------------------------------------------
+# --no-local-ca: drop a stale local CA (ca.pem/ca-key.pem) so TRUST_CA_LINE and
+# CURL_CA below do not trust a leftover quickstart CA while the server now uses
+# publicly-trusted material.
+if [ "$NO_LOCAL_CA" = "1" ] && [ -f "$SCRIPT_DIR/tls/ca.pem" ]; then
+  log "removing the local CA (tls/ca.pem, tls/ca-key.pem) per --no-local-ca…"
+  rm -f "$SCRIPT_DIR/tls/ca.pem" "$SCRIPT_DIR/tls/ca-key.pem"
+fi
 if [ ! -f "$SCRIPT_DIR/tls/chain.pem" ]; then
   log "generating a local CA and server certificate for $DOMAIN (dev/quickstart)…"
   openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
@@ -123,7 +136,7 @@ write_caddyfile() {
 }
 
 (spa_csp) {
-	header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 }
 EOF
   if [ "$TWO_DOMAIN" = "0" ]; then
@@ -182,8 +195,10 @@ https://$UI_DOMAIN {
 	import security_headers
 	import spa_csp
 
-	# Same-origin API proxy — the browser never needs CORS.
-	@api path /v1/* /oauth2/* /_session/* /.well-known/*
+	# Same-origin API/UI proxy — the browser never needs CORS.
+	# /ui/* is required for OIDC authorise (/ui/oauth2), logout (/ui/logout),
+	# credential updates (/ui/update_credentials) and self-recovery (/ui/recover).
+	@api path /v1/* /oauth2/* /ui/* /_session/* /.well-known/*
 	handle @api {
 		reverse_proxy kanidm:8443 {
 			transport http {
@@ -209,9 +224,15 @@ write_caddyfile
 # --- Stage the SPA -------------------------------------------------------------
 log "staging the SPA into deploy/ui…"
 cp "$REPO_ROOT/index.html" "$SCRIPT_DIR/ui/index.html"
-rm -rf "$SCRIPT_DIR/ui/css" "$SCRIPT_DIR/ui/js"
+rm -rf "$SCRIPT_DIR/ui/css" "$SCRIPT_DIR/ui/js" "$SCRIPT_DIR/ui/locales"
 cp -r "$REPO_ROOT/css" "$SCRIPT_DIR/ui/css"
 cp -r "$REPO_ROOT/js" "$SCRIPT_DIR/ui/js"
+[ -d "$REPO_ROOT/locales" ] && cp -r "$REPO_ROOT/locales" "$SCRIPT_DIR/ui/locales"
+# umask 077 made the copies owner-only; the container reads them as root but
+# world-readable static assets are also what a bind-mounted web root expects.
+chmod 755 "$SCRIPT_DIR/ui" "$SCRIPT_DIR/ui/css" "$SCRIPT_DIR/ui/js"
+[ -d "$SCRIPT_DIR/ui/locales" ] && chmod 755 "$SCRIPT_DIR/ui/locales"
+find "$SCRIPT_DIR/ui" -type f -exec chmod 644 {} +
 
 # Point the staged config at the rendered domains (still overridable at
 # runtime with ?apiUrl=… and via the Settings page).
@@ -227,6 +248,13 @@ sed -i.bak \
   -e "s#oidcRedirectUri: 'https://idm.example.com/oauth2/redirect'#oidcRedirectUri: '$CFG_REDIRECT'#" \
   "$SCRIPT_DIR/ui/js/config.js"
 rm -f "$SCRIPT_DIR/ui/js/config.js.bak"
+# Sanity check: if the staged config no longer matches the expected template
+# (e.g. a re-unzip changed config.js), the substitution silently no-ops and
+# the UI would point at the wrong origin — fail loudly instead.
+grep -q "apiUrl: '$CFG_API'" "$SCRIPT_DIR/ui/js/config.js" \
+  || die "config.js substitution failed: apiUrl not set to '$CFG_API' — check ui/js/config.js"
+grep -q "oidcRedirectUri: '$CFG_REDIRECT'" "$SCRIPT_DIR/ui/js/config.js" \
+  || die "config.js substitution failed: oidcRedirectUri not set to '$CFG_REDIRECT' — check ui/js/config.js"
 
 # --- Start ---------------------------------------------------------------------
 log "starting Kanidm + Caddy…"
@@ -310,8 +338,8 @@ SHENASA_REDIRECT_URI="$BOOT_REDIRECT" \
   bash "$SCRIPT_DIR/bootstrap.sh"
 
 if [ "$DO_SEED" = "1" ]; then
-  log "running optional provisioning (seed.sh)…"
-  KANIDM_DOMAIN=$DOMAIN KANIDM_TLS_CA="$SCRIPT_DIR/tls/ca.pem" bash "$SCRIPT_DIR/seed.sh"
+  log "running optional provisioning (seed.sh --operators-group)…"
+  KANIDM_DOMAIN=$DOMAIN KANIDM_TLS_CA="$SCRIPT_DIR/tls/ca.pem" bash "$SCRIPT_DIR/seed.sh" --operators-group
 fi
 
 cat <<EOF

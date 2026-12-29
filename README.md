@@ -1,7 +1,11 @@
 # Shenasa — Admin UI for Kanidm
 
-[![Release](https://img.shields.io/badge/release-v1.3.0-blue)](https://github.com/mirzamohamadi/shenasa/releases)
-[![Kanidm compatibility](https://img.shields.io/badge/Kanidm-1.10.x%20%7C%201.11.x-blueviolet)](#compatibility)
+**New in 1.5** · [Release notes](docs/RELEASE-NOTES-v1.5.0.md) · [Shenasa access setup (Persian)](deploy/rbac/README.fa.md)
+
+Group-based delegation requires the optional server and Caddy configuration. Static-only installations retain the existing Kanidm access model.
+
+[![Release](https://img.shields.io/badge/release-v1.5.0-blue)](https://github.com/mirzamohamadi/shenasa/releases)
+[![Kanidm compatibility](https://img.shields.io/badge/Kanidm-1.10.x%20%7C%201.11.x%20%7C%201.12.x-blueviolet)](#compatibility)
 [![CI](https://github.com/mirzamohamadi/shenasa/actions/workflows/ci.yml/badge.svg)](https://github.com/mirzamohamadi/shenasa/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -9,8 +13,8 @@ Shenasa is a modern, dependency-free **administration UI for the
 [Kanidm](https://kanidm.com) identity management server**. It is *not* a
 standalone identity provider: the real identity engine is Kanidm. Shenasa
 gives administrators a clean web UI to manage users, groups, memberships,
-passkeys, OAuth2/OIDC apps, service accounts, reports and sessions —
-instead of using the `kanidm` CLI for everything.
+passkeys, invitations, sessions, and view analytics — instead of using the
+`kanidm` CLI for everything.
 
 The UI is a **static single-page application (SPA)** written in plain
 HTML/CSS/vanilla JS: no frameworks, no build step, no runtime npm packages,
@@ -29,19 +33,20 @@ Kanidm server** through its REST/OIDC/WebAuthn endpoints.
 
 ## Compatibility
 
-**Shenasa v1.3.0 supports Kanidm server `1.10.x` and `1.11.x`** — verified
-by diffing the v1.10.5 and v1.11.0 source trees. The deploy layer pins
-`kanidm/server:1.11.0` by default; `1.10.5` is the verified alternative (see
-`deploy/README.md` "Running Kanidm 1.11"). `deploy/setup.sh` refuses to ever
+**Shenasa v1.5.0 supports Kanidm server `1.10.x`, `1.11.x`, and `1.12.x`** — verified
+by diffing the v1.10.5, v1.11.0, and v1.12.4 source trees. The deploy layer pins
+`kanidm/server:1.11.0` by default; `1.10.5` and `1.12.4` are verified alternatives (see
+`deploy/README.md`). `deploy/setup.sh` refuses to ever
 roll the pinned image **backwards** below the tag a host already runs —
 Kanidm migrations are one-way.
 
 | Shenasa | Kanidm server | Status |
 | --- | --- | --- |
-| **v1.3.0** | **1.10.x** (recommended **1.10.5**) | ✅ Supported — every endpoint, auth flow, builtin ACP and error path the UI touches is source-verified against the Kanidm **v1.10.5** tree (file/line evidence in `docs/security-audit-1.0.0.md` and the CHANGELOG) |
-| **v1.3.0** | **1.11.x** (verified **1.11.0**) | ✅ Supported — the `/v1` route sets of 1.10.5 and 1.11.0 are **identical** (100/100 routes); dl15 builtin ACPs are additive-only vs dl14 (self-read attribute widening, OAuth2 introspection attributes) so the role/tier mapping is unchanged; auth scope semantics, the 600 s write window and the 7-day recycle retention are the same constants |
-| v1.3.0 | ≤ 1.9.x | ❌ Unsupported — earlier servers lack parts of the 1.10 REST/auth surface this UI relies on (stepped `/v1/auth` passkey flow, `/v1/reauth` write-unlock semantics) |
-| v1.3.0 | ≥ 1.12.x | ⚠️ Unverified — dev series; use *at your own risk* until a Shenasa release states support |
+| **v1.5.0** | **1.10.x** (recommended **1.10.5**) | ✅ Supported — every endpoint, auth flow, builtin ACP and error path the UI touches is source-verified against the Kanidm **v1.10.5** tree |
+| **v1.5.0** | **1.11.x** (verified **1.11.0**) | ✅ Supported — the `/v1` route sets of 1.10.5 and 1.11.0 are **identical** (98/98 `/v1` paths); dl15 builtin ACPs are additive-only vs dl14 |
+| **v1.5.0** | **1.12.x** (verified **1.12.4**) | ✅ Supported — `/v1` route set is identical to 1.11.0; additive SCIM Feature/Message endpoints and account-policy / service-account surfaces verified against `v1.12.4` |
+| v1.5.0 | ≤ 1.9.x | ❌ Unsupported — earlier servers lack parts of the 1.10+ REST/auth surface this UI relies on |
+| v1.5.0 | ≥ 1.13.x | ⚠️ Unverified — future series; use *at your own risk* until a Shenasa release states support |
 
 Notes:
 
@@ -95,23 +100,60 @@ Notes:
   `idm_*` roles annotated from the server's builtin ACPs, custom groups from
   their description attribute, editable in the group dialog). Permission
   denials explain Kanidm's tiered rules (see below).
-- **Apps (OAuth2/OIDC clients)** (`idm_oauth2_admins`): public (PKCE) vs
-  basic (confidential) clients. Create fields are the same either way —
-  Kanidm never accepts a secret on create; it generates one. After save,
-  the landing URL is written as a redirect origin and a basic secret is
-  shown once. Detail page: strict matching, extra origins, per-group
-  **scope / supplementary-scope / claim maps**, **Reveal basic secret**.
-  Operator guide: [`docs/APPS.md`](docs/APPS.md).
-- **Service accounts** (`idm_service_account_admins`): create/delete
-  service accounts, and full **API-token lifecycle** — list (with
-  read-only/read-write badges), issue with optional expiry/compact, the
-  full token shown exactly once with QR hand-off, revoke by id.
+- **Apps (OAuth2/OIDC clients)** (`idm_oauth2_admins`): manage your SSO
+  applications end-to-end — public (PKCE) vs basic (confidential) clients,
+  landing/redirect URIs with strict matching, per-group **scope maps**,
+  **supplementary scope maps** and **claim maps**, one-time basic-secret
+  reveal. Real `/v1/oauth2*` endpoints with the same payloads the
+  bootstrap scripts use (verified against v1.10.5 and v1.11.0).
+- **Service accounts** (`idm_service_account_admins`): complete Kanidm
+  service-account lifecycle — list/create/edit (rename, display name,
+  managed-by, multi-valued email)/delete, **validity & lock/unlock**
+  (`account_valid_from`, `account_expire`), **API-token lifecycle** (list,
+  issue with expiry/read-write/compact, one-time reveal + QR, revoke),
+  **generated password** (`_credential/_status` & `_credential/_generate`
+  one-time reveal + QR), **active sessions** (list/revoke UATs), **SSH
+  public keys**, **POSIX/Unix extensions** (`gidnumber`, `shell`), **group
+  memberships**, and legacy `_into_person` conversion.
+- **Security policies (Account Policies)** (`idm_account_policy_admins`):
+  enable `account_policy` on groups and manage all 8 real Kanidm policy
+  attributes (`credential_type_minimum`, `authsession_expiry`,
+  `privilege_expiry`, `auth_password_minimum_length`,
+  `allow_primary_cred_fallback`, `limit_search_max_results`,
+  `limit_search_max_filter_test`, `webauthn_attestation_ca_list`) with
+  reset/purge support. On **User detail**, view the computed **effective
+  security policy** across all applied policy groups, apply/remove policy
+  groups, quick-create & apply a new policy, or lock/unlock the account.
+- **SSH public keys & POSIX/Unix** (`idm_unix_admins`): manage SSH keys
+  and POSIX extensions (`gidnumber`, `loginshell`) on users, groups, and
+  service accounts.
+- **System & Directory** (`#/system`): manage **Server Features** (Kanidm
+  1.12 — e.g. Account Signup via `/scim/v1/Feature`), **Outbound Messages**
+  (queue list, Resend, Mark Sent via `/scim/v1/Message`), **Legacy
+  Applications** for App Passwords (`/scim/v1/Application`), editable
+  **Password Badlist** & **Denied Names**, searchable **Schema Explorer**,
+  **Access Control Profiles**, and **Sync Accounts (SCIM)** (create,
+  issue/destroy sync token, Finalise, Terminate).
+- **Full Person & Helpdesk surface**: RADIUS secrets (`/_radius`), Client
+  Certificates X.509 (`/_certificate`), POSIX passwords (`/_unix/_credential`),
+  email credential-reset links (`/_credential/_update_intent_send`), test
+  messages, Helpdesk User Identity Verification (`/_identify_user`),
+  Application Passwords, OAuth2/Domain logo upload & claim join strategies,
+  and **My Applications (SSO links)** on Profile (`GET /v1/self/_applinks`).
+- **Console / Terminal Mode** (`#/console`): hybrid admin terminal with
+  (1) a built-in **Kanidm REST Console** supporting `kanidm` CLI-style
+  commands, `/v1/raw/*` directory queries, and direct `api` calls over your
+  authenticated session, plus (2) an optional hardened **OS Terminal (WSS
+  Bridge)** (`deploy/terminal-bridge/`) for running real OS and `kanidm`
+  CLI commands behind Kanidm `/v1/self` authentication and RBAC.
 - **Recycle bin**: list soft-deleted entries and revive them (real
   `/v1/recycle_bin` endpoints; requires `idm_recycle_bin_admins`). Entries
   are retained for 7 days (Kanidm server constant), then purged by the
   server on schedule — 1.10 exposes no manual per-object purge endpoint,
   so Shenasa documents this instead of offering a dead button.
-- **Sessions**: the real current-session token view (`/v1/self/_uat`).
+- **Sessions**: current-session token view (`/v1/self/_uat`) plus listing
+  and revoking active account sessions (User Auth Tokens via
+  `/v1/account/{id}/_user_auth_token`).
 - **Idle sign-out**: Settings → *Idle sign-out (minutes)* signs the user
   out (locally **and** server-side) after N inactive minutes; 0 = off.
 - **Write unlock (step-up)**: interactive Kanidm sessions are read-only
@@ -216,7 +258,7 @@ PKCE client — there is no secret):
 | --- | --- | --- |
 | `apiUrl` | `https://idm.example.com/v1` | Kanidm REST base, **ends in `/v1`** |
 | `oidcClientId` | `shenasa_admin_ui` | public OAuth2 client |
-| `oidcScope` | `openid profile email groups` | without `groups` Kanidm will not emit the SPNs Shenasa maps to UI roles |
+| `oidcScope` | `openid profile email` | |
 | `oidcRedirectUri` | `https://idm.example.com/oauth2/redirect` | must be registered on the client |
 | `theme` | `light` | `light`/`dark`/`auto` |
 
@@ -280,12 +322,10 @@ container build, a real-Kanidm integration test, and `npm audit`.
 index.html            SPA shell (login + app), CSP meta
 css/styles.css        design tokens, light/dark themes
 js/  config.js i18n.js store.js api.js validation.js ui.js auth.js
-     qrcode.js pages.js app.js        (plain scripts, loaded in order)
+     qrcode.js pages.js console.js app.js   (plain scripts, loaded in order)
 docs/  openapi.yaml          endpoints the client uses
-       USER-GUIDE.md         every page + RBAC/tiering
-       APPS.md               OAuth2/OIDC operator guide
-       GITHUB-RELEASE-v1.3.0.md  paste-ready GitHub release pack
-       RELEASING.md          maintainer release procedure
+       USER-GUIDE.md         full usage guide + RBAC/tiering best practice
+       RELEASING.md          maintainer release/publishing procedure
        ROADMAP.md            public development roadmap
        security-audit-1.0.0.md   pre-1.0 audit evidence
 deploy/               docker-compose, Caddyfile, nginx examples, scripts
@@ -295,13 +335,9 @@ test/     smoke.test.js (jsdom), integration.sh (real Kanidm)
 
 ## Documentation
 
-- **[docs/USER-GUIDE.md](docs/USER-GUIDE.md)** — how every page works,
-  everyday operations, and the **RBAC & tiering** model.
-- **[docs/APPS.md](docs/APPS.md)** — OAuth2/OIDC clients: create contract,
-  secret/origin behaviour, scope maps, adding a third-party app.
-- **[docs/GITHUB-RELEASE-v1.3.0.md](docs/GITHUB-RELEASE-v1.3.0.md)** —
-  paste-ready GitHub About text, tag commands; notes in
-  [`docs/RELEASE-NOTES-v1.3.0.md`](docs/RELEASE-NOTES-v1.3.0.md).
+- **[docs/USER-GUIDE.md](docs/USER-GUIDE.md)** — how to use every page,
+  everyday operations cookbook, and a full **RBAC & tiering best practice**
+  section for Kanidm delegation.
 - **[docs/openapi.yaml](docs/openapi.yaml)** — the Kanidm endpoints the
   client uses.
 - **[docs/security-audit-1.0.0.md](docs/security-audit-1.0.0.md)** —

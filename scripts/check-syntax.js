@@ -24,7 +24,7 @@ function jsFiles(dir) {
     .map((f) => path.join(dir, f));
 }
 
-const targets = [...jsFiles('js'), ...jsFiles('scripts'), ...jsFiles('test')];
+const targets = [...jsFiles('js'), ...jsFiles('scripts'), ...jsFiles('test'), ...jsFiles('deploy/terminal-bridge')];
 
 console.log(`syntax: checking ${targets.length} JavaScript files`);
 for (const file of targets) {

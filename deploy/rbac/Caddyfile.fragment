@@ -1,0 +1,19 @@
+# Inside the same-origin Caddy site. Keep these before the general Kanidm handle.
+handle /v1/shenasa/* {
+  reverse_proxy shenasa-access:8080
+}
+@management {
+  path /v1/* /scim/*
+  not path /v1/auth /v1/auth/valid /v1/reauth /v1/logout /v1/self /v1/self/_uat /v1/self/_applinks /v1/credential/* /v1/oauth2/authorise /v1/oauth2/authorise/permit /v1/oauth2/authorise/reject
+}
+handle @management {
+  forward_auth shenasa-access:8080 {
+    uri /check
+  }
+  reverse_proxy https://{$SHENASA_IDM:shenasa-preview-idm}:8443 {
+    transport http {
+      tls_server_name {$SHENASA_HOST:localhost}
+      tls_trusted_ca_certs /tls/ca.pem
+    }
+  }
+}

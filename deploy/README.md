@@ -130,6 +130,56 @@ docker logs -f shenasa-kanidm            # live audit/event stream
 docker logs shenasa-kanidm --since 1h | grep -i <operation-id-or-user>
 ```
 
+### Shipping Kanidm logs to Splunk
+
+Kanidm 1.11.x has **no REST API for audit logs** — it logs to stdout/journald
+and can also emit OTLP traces (`otel_grpc_url` in `server.toml`). The
+supported way to get logs into Splunk is therefore to **ship the logs**:
+this directory contains an OpenTelemetry Collector template that tails the
+Docker container logs and forwards them to the Splunk **HTTP Event
+Collector (HEC)**.
+
+Setup:
+
+1. Create an HEC token in Splunk (*Settings → Data inputs → HTTP Event
+   Collector*) and an index named `kanidm` (or edit the template).
+2. Copy and edit the collector config:
+
+   ```sh
+   cp deploy/splunk/otel-collector-config.yml.example \
+      deploy/splunk/otel-collector-config.yml
+   ```
+
+3. Run the stack with the override (never put the token in a file that is
+   committed — export it or use a local `.env`):
+
+   ```sh
+   export SPLUNK_HEC_URL=https://splunk.example.com:8088
+   export SPLUNK_HEC_TOKEN=<your HEC token>
+   docker compose -f deploy/docker-compose.yml \
+     -f deploy/splunk/docker-compose.splunk.yml up -d
+   ```
+
+4. Verify in Splunk: `index=kanidm sourcetype=kanidm:log` should show
+   kanidm events within a minute of activity.
+
+Notes and hardening:
+
+- The collector image is **pinned to an exact version**
+  (`otel/opentelemetry-collector-contrib:0.163.0`) — never track `:latest`
+  on an identity server's log path.
+- It mounts `/var/lib/docker/containers` **read-only** and does **not**
+  mount the Docker socket, so it cannot control the Docker daemon.
+- The HEC token is injected via `SPLUNK_HEC_TOKEN` and never written into
+  the compose or collector config files.
+- For a **systemd (non-docker) Kanidm**, switch the collector to the
+  `journald` receiver (commented in the template) instead of
+  `filelog/docker`.
+- Query this data in Splunk with saved searches for sign-in failures,
+  admin actions, and OAuth2 client changes; alerting/reporting happens on
+  the Splunk side — the Shenasa UI intentionally keeps **no direct Splunk
+  connection** (no HEC token ever reaches the browser).
+
 ### Which role can change which group (403s are by design)
 
 - `idm_group_admins` → ordinary groups only (never the built-in idm_* ones).
@@ -248,6 +298,8 @@ times out.
 | `Caddyfile.example` / `Caddyfile.ui` | reverse-proxy + SPA serving with hardened headers |
 | `nginx/*.conf.example` | nginx equivalents (single-origin + two-domain with CORS) |
 | `Dockerfile.ui` | static SPA image (`docker build -f deploy/Dockerfile.ui .`) |
+| `splunk/otel-collector-config.yml.example` | OpenTelemetry Collector template: ship Kanidm logs to Splunk HEC |
+| `splunk/docker-compose.splunk.yml` | compose override that adds the log shipper |
 | `setup.sh` | one-command org setup |
 | `bootstrap.sh` | recover admin, create the OAuth2 client |
 | `seed.sh` | optional operator provisioning (**no fake data by default**) |

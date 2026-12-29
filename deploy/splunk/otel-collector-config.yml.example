@@ -1,0 +1,76 @@
+# OpenTelemetry Collector configuration — ships Kanidm logs to Splunk.
+#
+# Kanidm (1.11.x) has NO REST API for audit logs: it logs to stdout (docker)
+# or journald (systemd), and optionally emits OTLP traces when
+# `otel_grpc_url` is set in server.toml. This collector picks the container
+# logs up from the Docker JSON log files and forwards them to the Splunk
+# HTTP Event Collector (HEC).
+#
+# Usage: copy this file to otel-collector-config.yml, fill in the Splunk HEC
+# endpoint, and run:  docker compose -f deploy/docker-compose.yml \
+#   -f deploy/splunk/docker-compose.splunk.yml up -d otel-collector
+#
+# NEVER ship the HEC token in this file or in the compose file: it is read
+# from the SPLUNK_HEC_TOKEN environment variable (a local .env or your
+# secret manager) via ${env:SPLUNK_HEC_TOKEN}.
+
+receivers:
+  # Docker container logs (kanidm + caddy write here). Requires the
+  # /var/lib/docker/containers bind mount in docker-compose.splunk.yml.
+  filelog/docker:
+    include:
+      - /var/lib/docker/containers/*/*.log
+    start_at: end
+    include_file_path: false
+    retry_on_failure:
+      enabled: true
+    operators:
+      # Attach the log file name (contains the container id) so Splunk can
+      # filter by source. Add a filter operator here if this collector must
+      # only ship specific containers.
+      - type: move
+        from: attributes["log.file.name"]
+        to: resource["container.file.name"]
+      - type: add
+        field: resource["service.name"]
+        value: kanidm
+
+  # systemd journal — use this INSTEAD of filelog/docker when Kanidm runs
+  # as a systemd service (bare-metal / non-docker deployment).
+  # journald:
+  #   files: ["/var/log/journal", "/run/log/journal"]
+
+processors:
+  # Batches reduce HEC API calls; memory_limiter keeps the collector bounded.
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+  batch:
+    timeout: 5s
+    send_batch_size: 500
+
+exporters:
+  # Splunk HEC (HTTP Event Collector). Create the token in
+  # Splunk: Settings -> Data inputs -> HTTP Event Collector.
+  splunk_hec/logs:
+    token: "${env:SPLUNK_HEC_TOKEN}"
+    # e.g. https://splunk.example.com:8088
+    endpoint: "${env:SPLUNK_HEC_URL}"
+    index: "kanidm"
+    source: "kanidm"
+    sourcetype: "kanidm:log"
+    #tls:
+    #  ca_file: /etc/otel/splunk-ca.pem
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 1000
+    retry_on_failure:
+      enabled: true
+
+service:
+  pipelines:
+    logs:
+      receivers: [filelog/docker]
+      processors: [memory_limiter, batch]
+      exporters: [splunk_hec/logs]

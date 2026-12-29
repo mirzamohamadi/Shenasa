@@ -65,14 +65,18 @@ need docker
 # Derive the OAuth2 origin (scheme://host[:port]) from the redirect URI.
 SHENASA_ORIGIN=$(printf '%s' "$SHENASA_REDIRECT_URI" | sed -E 's#^((https?)://[^/]+)/?.*$#\1#')
 
+# Redact anything that looks like a password before echoing output to the
+# terminal: recover-account failures must never leak the generated secret.
+redact() { sed -E 's/(password[^:]*):.*/\1: ***REDACTED***/Ig'; }
+
 # --- 1. Recover the idm_admin password -------------------------------------
 log "recovering idm_admin credentials (kanidmd recover-account)…"
 RECOVER_OUT=$("${COMPOSE[@]}" exec -T kanidm kanidmd recover-account idm_admin 2>&1) || {
-  printf '%s\n' "$RECOVER_OUT" >&2
+  printf '%s\n' "$RECOVER_OUT" | redact >&2
   die "recover-account failed — is the kanidm container running? (docker compose up -d)"
 }
 printf '%s\n' "$RECOVER_OUT" | grep -qi 'new_password' || {
-  printf '%s\n' "$RECOVER_OUT" >&2
+  printf '%s\n' "$RECOVER_OUT" | redact >&2
   die "recover-account did not return a password"
 }
 IDM_ADMIN_PASSWORD=$(printf '%s\n' "$RECOVER_OUT" | sed -n 's/.*new_password: "\([^"]*\)".*/\1/p' | head -n1)
@@ -80,30 +84,45 @@ IDM_ADMIN_PASSWORD=$(printf '%s\n' "$RECOVER_OUT" | sed -n 's/.*new_password: "\
 if [ -z "$IDM_ADMIN_PASSWORD" ]; then
   IDM_ADMIN_PASSWORD=$(printf '%s\n' "$RECOVER_OUT" | grep -i 'password' | tail -n1 | sed -E 's/.*[Pp]assword:?[[:space:]]*"?([^" ]+)"?.*/\1/')
 fi
-[ -n "$IDM_ADMIN_PASSWORD" ] || die "could not parse the new password from recover-account output"
+[ -n "$IDM_ADMIN_PASSWORD" ] || {
+  printf '%s\n' "$RECOVER_OUT" | redact >&2
+  die "could not parse the new password from recover-account output"
+}
 log "idm_admin password recovered (keep it safe)."
 
 # --- 2. REST login (step-based password auth) -------------------------------
+# Secrets never appear in argv: the password is piped into jq (no --arg) and
+# the bearer token is passed to curl via -H @file (a 0600 temp file), so no
+# secret is visible in the process list.
 COOKIE_JAR=$(mktemp)
 RESP_FILE=$(mktemp)
-trap 'rm -f "$COOKIE_JAR" "$RESP_FILE"' EXIT
+umask_bak=$(umask)
+umask 077
+HDR_FILE=$(mktemp)
+umask "$umask_bak"
+trap 'rm -f "$COOKIE_JAR" "$RESP_FILE" "$HDR_FILE"' EXIT
+chmod 600 "$COOKIE_JAR" "$RESP_FILE" "$HDR_FILE" 2>/dev/null || true
 
 auth_step() {
-  curl -fsS "${CURL_CA[@]}" "${CURL_RESOLVE[@]}" -c "$COOKIE_JAR" -b "$COOKIE_JAR" \
+  # Pass body via stdin (-d @-) so credentials never appear in argv / ps.
+  printf '%s' "$1" | curl -fsS "${CURL_CA[@]}" "${CURL_RESOLVE[@]}" -c "$COOKIE_JAR" -b "$COOKIE_JAR" \
     -H 'Content-Type: application/json' -H 'Accept: application/json' \
-    -X POST "$KANIDM_API_ORIGIN/v1/auth" -d "$1"
+    -X POST "$KANIDM_API_ORIGIN/v1/auth" -d @-
 }
 
 log "logging in over REST (/v1/auth, password mechanism)…"
 auth_step '{"step":{"init":"idm_admin"}}' >/dev/null || die "auth step 'init' failed"
 auth_step '{"step":{"begin":"password"}}' >/dev/null || die "auth step 'begin' failed"
-LOGIN_JSON=$(jq -nc --arg pw "$IDM_ADMIN_PASSWORD" '{step:{cred:{password:$pw}}}')
+# jq -Rs reads the raw password from stdin and emits it JSON-escaped — the
+# secret stays out of argv and out of the process list.
+LOGIN_JSON=$(printf '%s' "$IDM_ADMIN_PASSWORD" | jq -Rs '{step:{cred:{password:.}}}')
 LOGIN_RESP=$(auth_step "$LOGIN_JSON") || die "auth step 'cred' failed"
 TOKEN=$(printf '%s' "$LOGIN_RESP" | jq -r '.state.success // .token // .jwt // empty')
 [ -n "$TOKEN" ] || {
-  printf '%s\n' "$LOGIN_RESP" >&2
+  printf '%s\n' "$LOGIN_RESP" | redact >&2
   die "login did not return a session token. Cookie continuity and JSON shapes vary by Kanidm version."
 }
+printf 'Authorization: Bearer %s\n' "$TOKEN" > "$HDR_FILE"
 log "authenticated as idm_admin."
 
 # req METHOD PATH [JSON]  →  global $STATUS (http code) and body in $RESP_FILE
@@ -113,7 +132,7 @@ req() {
   if [ -n "$body" ]; then
     args=(-H 'Content-Type: application/json' -d "$body")
   fi
-  curl -sS "${CURL_CA[@]}" "${CURL_RESOLVE[@]}" -H "Authorization: Bearer $TOKEN" \
+  curl -sS "${CURL_CA[@]}" "${CURL_RESOLVE[@]}" -H @"$HDR_FILE" \
     -c "$COOKIE_JAR" -b "$COOKIE_JAR" -H 'Accept: application/json' \
     "${args[@]}" -o "$RESP_FILE" -w '%{http_code}' \
     -X "$method" "$KANIDM_API_ORIGIN$path"
@@ -175,7 +194,7 @@ log "redirect URL (landing) set: $SHENASA_REDIRECT_URI"
 # --- 5. Scope maps: role groups -> allowed scopes (groups claim => RBAC) -----
 # POST /v1/oauth2/{rs}/_scopemap/{group} with a JSON list of scopes. The
 # built-in "groups" scope emits group SPNs, which Shenasa maps to UI roles.
-ROLE_GROUPS="idm_admins idm_people_admins idm_group_admins idm_people_pii_read idm_access_control_admins idm_people_self_mail_write idm_service_desk"
+ROLE_GROUPS="idm_admins idm_people_admins idm_group_admins idm_people_pii_read idm_access_control_admins idm_people_self_mail_write idm_service_desk idm_oauth2_admins idm_service_account_admins idm_recycle_bin_admins domain_admins"
 SCOPES_JSON='["openid","profile","email","groups"]'
 FAILED_GROUPS=""
 for g in $ROLE_GROUPS; do

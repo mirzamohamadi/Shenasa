@@ -1,0 +1,34 @@
+# Optional Compose override — enables the hardened OS Terminal WebSocket Bridge
+# for Shenasa Console -> OS Terminal tab.
+#
+# Usage (from deploy/):
+#   export SHENASA_ORIGIN=https://idm.example.com
+#   docker compose -f docker-compose.yml -f terminal-bridge/docker-compose.terminal.yml up -d
+#
+# Then proxy /admin/terminal/ws to terminal-bridge:8085 in Caddy/Nginx.
+services:
+  terminal-bridge:
+    build:
+      context: ./terminal-bridge
+      dockerfile: Dockerfile
+    container_name: shenasa-terminal-bridge
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      BIND: "0.0.0.0"
+      PORT: "8085"
+      KANIDM_API_URL: "https://kanidm:8443/v1"
+      KANIDM_CA_FILE: "/srv/tls/ca.pem"
+      ALLOWED_ORIGINS: "${SHENASA_ORIGIN:?set SHENASA_ORIGIN (e.g. https://idm.example.com)}"
+      REQUIRED_ROLES: "system_admins,idm_admins"
+      SHELL_BIN: "/bin/bash"
+      IDLE_TIMEOUT_SEC: "600"
+      MAX_SESSIONS: "4"
+    volumes:
+      - ./tls/ca.pem:/srv/tls/ca.pem:ro
+    depends_on:
+      kanidm:
+        condition: service_healthy

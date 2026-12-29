@@ -4,12 +4,197 @@ All notable changes to Shenasa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [1.3.0] - 2026-08-17
+## [1.5.0] - 2026-12-29
 
-Public tag after v1.1.0. Ships the roadmap's **v1.2 "Operations at scale"**
-and **v1.3 "Deeper lifecycle"** as ONE release (the v1.2 tag is skipped).
-Includes the Apps create/hardening work that never shipped as a separate
-patch. 71/71 self-tests.
+- Added an optional server-backed Shenasa access manager with group roles, directory views and delegated recovery.
+- Added a Policies tab with editable account settings and reviewed group-to-group copies.
+- Updated SCIM proxy examples, Windows integration tests, CI version coverage and release checks.
+- See [upgrade notes](docs/RELEASE-NOTES-v1.5.0.md) for deployment steps and limitations.
+
+## [1.4.0] - 2026-12-29
+
+Major feature and hardening release: adds Hybrid **Console / Terminal Mode**,
+full **User Security Policies (Account Policies)**, complete **Kanidm Service
+Account** lifecycle coverage, **SSH / POSIX / UAT Sessions / System & Sync**
+management, official **Kanidm 1.12.x** support (verified against `v1.12.4`),
+and fixes every security and functional defect uncovered in the v1.3.2 audit.
+
+### Added
+
+- **Hybrid Console / Terminal Mode (`#/console`, `js/console.js`)**:
+  - **Kanidm REST Console (built-in, zero backend)**: interactive terminal
+    with command history (`↑`/`↓`), Tab autocomplete, quick-command chips,
+    and `kanidm` CLI-style commands (`person`, `group`, `group account-policy`,
+    `service-account`, `system oauth2`, `domain`, `recycle`, `system`,
+    `whoami`, `reauth`), low-level `/v1/raw/{search,create,modify,delete}`,
+    and direct `api <METHOD> <PATH> [JSON]` calls over the live session.
+  - **OS Terminal (WSS Bridge, optional sidecar in `deploy/terminal-bridge/`)**:
+    zero-dependency Node.js RFC 6455 WebSocket shell bridge verified live
+    against Kanidm `GET /v1/self` + `REQUIRED_ROLES` (`system_admins,idm_admins`),
+    Origin allowlist, non-root container (`cap_drop: ALL`), idle timeout,
+    and JSON audit logging. Configured via Settings → `terminalWsUrl` (`wss://`
+    or loopback `ws://`).
+- **User Security Policies (Account Policies)**:
+  - **Group detail**: enable `account_policy` (`POST /v1/group/{id}/_attr/class`
+    `["account_policy"]`) and manage all 8 source-verified Kanidm policy
+    attributes (`credential_type_minimum`, `authsession_expiry`,
+    `privilege_expiry`, `auth_password_minimum_length`,
+    `allow_primary_cred_fallback`, `limit_search_max_results`,
+    `limit_search_max_filter_test`, `webauthn_attestation_ca_list`) with
+    `DELETE` reset support (`libs/client/src/group.rs`).
+  - **User detail**: displays applied `account_policy` groups, computes the
+    **effective security policy** (strictest-wins across groups), allows
+    one-click policy assignment/removal, quick-create & apply of a new policy
+    group, and immediate **Lock (expire now) / Unlock (clear expiry)** actions.
+- **Complete Kanidm Service Account Management**:
+  - Edit service accounts (rename `name`, `displayname`, `entry_managed_by`,
+    multi-valued `mail`), validity editing + lock/unlock, generated password
+    status & one-time reset (`_credential/_status`, `_credential/_generate`
+    with Copy + QR), active session (UAT) listing/revocation, SSH public keys,
+    POSIX/Unix extensions (`gidnumber`, `shell`), group memberships, and
+    legacy `_into_person` migration helper (verified against
+    `libs/client/src/service_account.rs`).
+- **Active Session (UAT) management**: list and revoke active User Auth Tokens
+  on **Sessions**, **User detail**, and **Service account detail** via
+  `GET/DELETE /v1/account/{id}/_user_auth_token`.
+- **SSH Public Keys & POSIX/Unix extensions** on Users, Groups, and Service
+  Accounts.
+- **System & Directory page (`#/system`)**: editable Password Badlist &
+  Denied Names (`POST/DELETE /v1/system/_attr/*`), searchable Schema Explorer
+  (AttributeTypes & ClassTypes), Access Control Profiles, **Server Features**
+  (Kanidm 1.12 Account Signup toggle via `/scim/v1/Feature`), **Outbound
+  Messages Queue** (`Resend`, `Mark Sent`, `Send Test`), **Legacy
+  Applications** (`/scim/v1/Application`), and **Sync Accounts (SCIM)**
+  (create, generate/destroy sync token, Finalise, Terminate).
+- **100% Kanidm v1.12.4 Person, OAuth2, Domain & Profile UI coverage**:
+  - **User detail**: RADIUS secret show/rotate/delete (`/_radius`), Client
+    Certificates X.509 list/upload (`/_certificate`), POSIX password
+    set/clear (`/_unix/_credential`), Email credential-reset link
+    (`/_credential/_update_intent_send`), Send test message, Helpdesk User
+    Identity Verification (`/_identify_user`), and Application Passwords
+    create/revoke (`/scim/v1/Person/{id}/Application/*`).
+  - **OAuth2 App detail & Domain settings**: Application/Domain logo
+    upload/delete (`/_image` multipart) and OAuth2 Claim Map Join Strategy
+    (`csv` / `ssv` / `array`).
+  - **Profile**: **My Applications (SSO links)** card (`GET /v1/self/_applinks`).
+- **Kanidm 1.12.x compatibility**: verified against `v1.12.4` and added
+  `[1, 12]` to `Store.SUPPORTED_KANIDM`.
+
+### Security
+
+- **Bearer token revocation on sign-out**: `Auth.signOut()` now calls
+  `GET /v1/logout` with the active Bearer token before clearing local state
+  (verified in `server/core/src/https/v1.rs`), closing passkey and stepped-up
+  sessions immediately server-side instead of leaving tokens valid until expiry.
+- **Credentials truly removed from `curl` argv**: `deploy/bootstrap.sh` and
+  `deploy/seed.sh` now pipe JSON auth bodies over `stdin` (`-d @-`).
+- **Nginx two-domain CORS hardening**: added `Vary: Origin`,
+  `Access-Control-Expose-Headers: X-KANIDM-VERSION`, and conditional
+  `Access-Control-Allow-Credentials` only when Origin matches.
+- **Container & CI hardening**: pinned `caddy:2.8.4-alpine` in
+  `deploy/docker-compose.yml` and `deploy/Dockerfile.ui`, changed Caddy
+  `depends_on` to `condition: service_healthy`, added `permissions: contents: read`
+  in `.github/workflows/ci.yml`, and updated CSP `connect-src` to include `wss:`.
+- **Prototype-safe lookup & CSV guard**: replaced plain `{}` with
+  `Object.create(null)` in `Pages.reports` (`peopleSet`), added a 5 MB file
+  size cap and client-side row validation to user CSV import.
+
+### Fixed
+
+- **OIDC `?error=` callback handling**: `app.js` now invokes
+  `Auth.handleRedirectCallback` when `params.error` is present (not only
+  `params.code`), so IdP sign-in denials are properly surfaced.
+- **Navigation race conditions**: added `App.routeEpoch()` checks across all
+  async page renderers and report workers so fast navigation never overwrites
+  the current page or leaks background fan-out calls.
+- **Settings fixes**: `Domain settings` Save button now has `type="button"`
+  (preventing native form submit/reload) and sends `[]` when clearing display
+  name; changing `locale` now captures `prevLocale` before mutating config so
+  the page reloads as intended; custom inputs now carry matching `id`s for
+  `<label for>`.
+- **App detail fixes**: deleting the last redirect origin now sends an empty
+  array purge (`[]`), fixed the click event listener leak across re-renders,
+  and added `try/catch` to `mapRemove`.
+- **Error toast accuracy**: HTTP 403 on read-only sessions now shows the
+  step-up hint only for write requests, keeping role guidance on `GET` reads.
+- **Dashboard performance**: computes analytics from `Api.stats()` data via
+  `Api.computeAnalytics()` instead of fetching `/person` and `/group` twice.
+- **Misc UI & deploy fixes**: removed duplicate `i18n.js` keys
+  (`svc.tokens.issuedTitle`, `role.desc.domain_admins`), fixed double-escaping
+  in the step-up button, added WCAG modal focus trap in `Ui.openModal`, parsed
+  API token expiry in UTC, added `/ui/*` to Topology B same-origin proxies
+  (`Caddyfile.example`, `setup.sh`, `two-domain.conf.example`), fixed `seed.sh`
+  sending illegal `displayname` on groups and `setup.sh --seed` passing
+  `--operators-group`, added v1.1–v1.3 roles to `bootstrap.sh` `ROLE_GROUPS`,
+  and included `locales/` in `setup.sh`, `Dockerfile.ui`, and `Makefile`.
+
+## [1.3.2] - 2026-10-25
+
+Hardening patch after a full technical and security audit of v1.3.1
+(findings + feasibility matrix in `docs/security-audit-1.3.1.md`).
+No new features.
+
+### Security
+
+- **`?apiUrl=` query override restricted to the deployment's own registrable
+  domain**: the query override is unauthenticated, and a crafted link could
+  previously re-point the whole client (and the SSO sign-in) at an attacker's
+  server — a credential-phishing page rendered under the trusted origin's
+  URL bar, silently overriding localStorage AND the shipped defaults.
+  Deliberate exceptions: loopback SPA origins (dev quick start) and the
+  Settings-page override (explicit operator action, unrestricted by design).
+  Known limitation, documented: multi-part public suffixes (co.uk) can
+  false-ALLOW — the login page therefore ALSO renders a prominent banner
+  whenever the API origin differs from the SPA origin.
+- **Container hardening**: `no-new-privileges` on both services; Caddy drops
+  ALL capabilities and keeps only `NET_BIND_SERVICE`; Kanidm gets the
+  upstream healthcheck (`/sbin/kanidmd scripting healthcheck`, verified
+  against the `kanidm/server` Dockerfile).
+- **Secrets out of argv**: `bootstrap.sh`/`seed.sh` pipe the password into
+  `jq` (no `--arg`) and pass the bearer token to `curl` via a 0600 `-H @file`
+  temp file, so no secret is visible in the process list. recover-account
+  failure output is redacted before echoing.
+- **setup.sh hardening**: `umask 077` for generated TLS material and rendered
+  configs; staged SPA files get 755/644; a `--no-local-ca` flag drops a stale
+  quickstart CA; the staged `config.js` substitution is sanity-checked after
+  `sed` (a re-unzip could otherwise silently no-op and point the UI at the
+  wrong origin).
+
+### Fixed
+
+- OIDC `azp` enforcement per Core §3.1.3.7: a multi-audience ID token without
+  `azp` naming this client was accepted before; it is now rejected.
+- 60 s clock-skew allowance on `exp` (tokens seconds from expiry on skewed
+  clients were strictly rejected).
+- The OIDC error response (`?error=access_denied&…`) on the redirect callback
+  is surfaced to the user instead of being silently ignored.
+- In-flight GET de-duplication is keyed on the session epoch, so a
+  sign-out/sign-in mid-flight can no longer hand the new session the previous
+  session's response.
+- `deploy/nginx/single-origin.conf.example`: the `/admin/` location now
+  repeats the full security-header set (nginx drops inherited `add_header`
+  lines as soon as a location declares any — the SPA responses lost HSTS).
+- CSV import in the reports page handles Excel's UTF-8 BOM; `fieldHtml`
+  generates `id="f-<name>"` inline so `<label for>` always binds (the old
+  `replace` heuristic was a no-op for custom inputs).
+- Sign-out's `res.json()` handling, modal `onMount` errors, and the
+  reset-link confirmation flow hardened; `Object.create(null)`-based
+  prototype-safe state maps in pages.js.
+- The repo's `.github/workflows/ci.yml` was missing from the shipped zip
+  (the CI badge was red): smoke + integration jobs restored.
+
+### Added (deploy templates only — no runtime dependency)
+
+- **Splunk log shipping templates** (`deploy/splunk/`): OpenTelemetry
+  Collector config (filelog/journald receivers → `splunk_hec` exporter with
+  the token injected via `SPLUNK_HEC_TOKEN`) and a compose override, image
+  pinned to an exact version. Kanidm 1.11.x exposes NO REST audit-log API —
+  shipping is the supported path; the Shenasa UI intentionally keeps no
+  direct Splunk connection.
+
+## [1.3.1] - 2026-08-17
+
+Hardening patch after a full source review of v1.3.0. No new features.
 
 ### Security
 
@@ -24,10 +209,12 @@ patch. 71/71 self-tests.
 - Malformed `%` sequences in the query string or in a hash route no longer crash boot / the router.
 - User and group CSV imports are capped at 2000 data rows so a huge file cannot freeze the tab.
 - Service-account **Issue API token** dialog showed raw JavaScript (`' + esc(t(…)) + '`) instead of the two option labels, because a `html\`…\`` template mixed in string-concat. The checkboxes now read **Read-write (unchecked = read-only)** and **Shorter token string**, each with a one-line explanation of what ticking them does.
-- Apps **New client** dropdown (public / basic) did not change any help text, so it looked dead. The fields are supposed to stay the same — Kanidm never accepts a secret on `POST /v1/oauth2/_basic` — but the live note now says so, and after Save a basic client the generated secret is shown once (same modal as **Reveal basic secret**).
-- Creating a client left the URL on `#/apps` and never wrote `oauth2_rs_origin`. With `oauth2_strict_redirect_uri=true` (the create default), SSO then rejected the callback until an operator added the landing URL by hand. Create now PATCHes that origin and navigates to `#/apps/{id}`.
 
+## [1.3.0] - 2026-08-08
 
+Ships the roadmap's **v1.2 "Operations at scale"** and **v1.3 "Deeper
+lifecycle"** as ONE release (the v1.2 tag is skipped by product decision;
+see `docs/ROADMAP.md`). 67/67 self-tests.
 
 ### Added (deeper lifecycle)
 
@@ -576,7 +763,7 @@ Initial development snapshot (pre-public; never tagged).
 - Documentation: README, deploy two-phase guide, SECURITY, CONTRIBUTING,
   OpenAPI reference, go-live checklist, MIT license.
 
-[Unreleased]: https://github.com/mirzamohamadi/shenasa/compare/v1.3.0...HEAD
-[1.3.0]: https://github.com/mirzamohamadi/shenasa/compare/v1.1.0...v1.3.0
+[Unreleased]: https://github.com/mirzamohamadi/shenasa/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/mirzamohamadi/Shenasa/compare/v1.3.0...v1.5.0
 [1.1.0]: https://github.com/mirzamohamadi/shenasa/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/mirzamohamadi/shenasa/releases/tag/v1.0.0

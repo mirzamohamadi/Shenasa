@@ -173,9 +173,8 @@
       return res(true);
     },
 
-    // OAuth2 client create/edit form. Landing URL required (https).
-    // Kanidm does NOT derive oauth2_rs_origin from landing — the UI
-    // PATCHes that attribute after create.
+    // OAuth2 client create/edit form. Landing URL required (Kanidm builds
+    // the origin list from it); managed-by optional group name.
     oauthClientForm: function (data, opts) {
       opts = opts || {};
       var rules = {
@@ -186,14 +185,16 @@
       return run(data, rules);
     },
 
-    // Service account create form — the server REQUIRES entry_managed_by.
+    // Service account create/edit form — entry_managed_by required on create.
     serviceAccountForm: function (data, opts) {
       opts = opts || {};
       var rules = {
         displayname: displayName,
         entryManagedBy: function (v) {
           if (typeof v !== 'string' || v.trim() === '') {
-            return res(false, 'Managed-by group is required — Kanidm rejects service accounts without one.');
+            return opts.skipManagedByRequired
+              ? res(true)
+              : res(false, 'Managed-by group is required — Kanidm rejects service accounts without one.');
           }
           var r = username(v.trim());
           return r.ok ? res(true) : res(false, 'Managed-by must be a valid group name.');

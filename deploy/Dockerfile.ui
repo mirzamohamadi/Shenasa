@@ -6,12 +6,13 @@
 #
 # Context must be the repository ROOT (so COPY can reach js/, css/, index.html).
 
-FROM caddy:2-alpine
+FROM caddy:2.8.4-alpine
 
 WORKDIR /srv/shenasa
 COPY index.html ./
 COPY css/ ./css/
 COPY js/ ./js/
+COPY locales/ ./locales/
 COPY deploy/Caddyfile.ui /etc/caddy/Caddyfile
 
 EXPOSE 80

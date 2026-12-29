@@ -37,11 +37,14 @@
     idleTimeoutMin: 0,
     // Optional community language pack code (BCP-47-ish, e.g. 'de', 'fa').
     // '' or 'en' = English core, no pack fetch. See js/i18n.js / locales/.
-    locale: ''
+    locale: '',
+    // Optional WebSocket URL for the hardened OS Terminal Bridge sidecar
+    // (e.g. wss://idm.example.com/admin/terminal/ws). Empty = disabled.
+    terminalWsUrl: ''
   };
 
   var ALLOWED_KEYS = [
-    'apiUrl', 'oidcClientId', 'oidcScope', 'oidcRedirectUri', 'theme', 'idleTimeoutMin', 'locale'
+    'apiUrl', 'oidcClientId', 'oidcScope', 'oidcRedirectUri', 'theme', 'idleTimeoutMin', 'locale', 'terminalWsUrl'
   ];
   var STORAGE_KEY = 'shenasa.config';
 
@@ -57,6 +60,81 @@
       return true;
     }
     return /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?(\/[^\s]*)?$/i.test(s);
+  }
+
+  // Absolute ws(s) URL for the optional OS Terminal Bridge. wss:// is allowed
+  // anywhere; plain ws:// is only allowed to loopback for local development.
+  function isSafeWsUrl(v) {
+    if (typeof v !== 'string') return false;
+    var s = v.trim();
+    if (!s || /\s/.test(s)) return false;
+    if (/^wss:\/\/[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(\/[^\s]*)?$/i.test(s)) {
+      return true;
+    }
+    return /^ws:\/\/(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?(\/[^\s]*)?$/i.test(s);
+  }
+
+  // Hostname of an absolute http(s) URL (scheme://host[:port]/...).
+  // Userinfo (@) and backslashes make the host unparseable -> ''.
+  function hostOf(url) {
+    var m = /^[a-z][a-z0-9+.-]*:\/\/([^/?#\s]+)/i.exec(String(url || ''));
+    var host = m ? m[1] : '';
+    if (host.lastIndexOf('@') >= 0) return ''; // reject userinfo tricks outright
+    return host.toLowerCase();
+  }
+
+  // Strip the port from a host (keeps IPv6 literals like [::1] intact).
+  function bareHost(hostWithPort) {
+    var h = String(hostWithPort || '');
+    if (h.charAt(0) === '[') {
+      var end = h.indexOf(']');
+      return end >= 0 ? h.slice(0, end + 1) : h;
+    }
+    return h.replace(/:[0-9]+$/, '');
+  }
+
+  function loopbackHost(host) {
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  }
+
+  // Coarse registrable-domain approximation: the last two labels. Good
+  // enough to tell attacker.tld from example.com; multi-part public
+  // suffixes (co.uk, com.au) can false-ALLOW, which is why the login page
+  // ALSO renders a prominent banner whenever the API origin differs from
+  // the SPA origin (see app.js renderLogin).
+  function sameRegistrableDomain(hostA, hostB) {
+    var a = String(hostA || '').split('.');
+    var b = String(hostB || '').split('.');
+    if (a.length < 2 || b.length < 2) return false;
+    return a.slice(-2).join('.') === b.slice(-2).join('.');
+  }
+
+  // The ?apiUrl= query override is UNAUTHENTICATED: a crafted link could
+  // point the whole client (and the SSO sign-in) at an attacker's server —
+  // a credential-phishing page rendered under the trusted origin's URL
+  // bar, silently overriding localStorage AND the shipped defaults. A
+  // QUERY override may therefore only re-point the API inside the
+  // deployment's own registrable domain (or the SPA origin itself).
+  // Deliberate exceptions:
+  //   - loopback SPA origins (dev: npm start on localhost) may override to
+  //     any https URL — localhost is not a phishing surface and the
+  //     documented quick start needs it;
+  //   - the Settings-page override is an explicit operator action and
+  //     stays unrestricted (it is also where cross-domain topologies are
+  //     configured on purpose).
+  function restrictQueryApiUrl(q) {
+    if (!q || !q.apiUrl) return q;
+    var loc = global.location;
+    var originUrl = loc && loc.origin ? String(loc.origin)
+      : (loc && loc.href ? /^([a-z][a-z0-9+.-]*:\/\/[^/?#\s]*)/i.exec(loc.href)[0] : '');
+    var originHost = bareHost(hostOf(originUrl));
+    if (!originHost) return q; // no location context (tests/embedders)
+    if (loopbackHost(originHost)) return q; // dev quick start
+    var apiHost = bareHost(hostOf(q.apiUrl));
+    if (!apiHost) { delete q.apiUrl; return q; }
+    if (apiHost === originHost || sameRegistrableDomain(apiHost, originHost)) return q;
+    delete q.apiUrl; // cross-domain link: dropped, defaults/storage win
+    return q;
   }
 
   function parseQuery(search) {
@@ -100,6 +178,7 @@
     // back to the shipped defaults.
     if (out.apiUrl && !isSafeHttpUrl(out.apiUrl)) delete out.apiUrl;
     if (out.oidcRedirectUri && !isSafeHttpUrl(out.oidcRedirectUri)) delete out.oidcRedirectUri;
+    if (out.terminalWsUrl && !isSafeWsUrl(out.terminalWsUrl)) delete out.terminalWsUrl;
     return out;
   }
 
@@ -121,6 +200,7 @@
     var fromStorage = pickAllowed(storageOverrides);
     for (k in fromStorage) merged[k] = fromStorage[k];
     var fromQuery = pickAllowed(parseQuery(searchString));
+    restrictQueryApiUrl(fromQuery);
     for (k in fromQuery) merged[k] = fromQuery[k];
     return merged;
   }
@@ -147,6 +227,7 @@
     resolve: resolve,
     oauthBaseOf: oauthBaseOf,
     isSafeHttpUrl: isSafeHttpUrl,
+    isSafeWsUrl: isSafeWsUrl,
 
     // Load the effective config for this page load.
     load: function (searchString) {
@@ -156,12 +237,24 @@
     },
 
     // Persist overrides to localStorage (Settings page). Only allowed keys
-    // are written; values remain public — never store secrets.
+    // are written; values remain public — never store secrets. Storage may
+    // be unavailable (Safari private mode, quota): the caller is told so a
+    // failed save no longer throws unhandled and silently loses the config.
     save: function (map) {
-      global.localStorage.setItem(STORAGE_KEY, JSON.stringify(pickAllowed(map)));
+      try {
+        global.localStorage.setItem(STORAGE_KEY, JSON.stringify(pickAllowed(map)));
+        return true;
+      } catch (e) {
+        return false;
+      }
     },
     reset: function () {
-      global.localStorage.removeItem(STORAGE_KEY);
+      try {
+        global.localStorage.removeItem(STORAGE_KEY);
+        return true;
+      } catch (e) {
+        return false;
+      }
     },
     storedOverrides: function () {
       return readStorage();
@@ -176,6 +269,7 @@
     redirectUri: function () { return global.SHENASA_CONFIG.oidcRedirectUri; },
     theme: function () { return global.SHENASA_CONFIG.theme || 'light'; },
     locale: function () { return global.SHENASA_CONFIG.locale || ''; },
+    terminalWsUrl: function () { return global.SHENASA_CONFIG.terminalWsUrl || ''; },
     // Idle sign-out in whole minutes (0 = disabled). Clamped to sane bounds.
     idleTimeoutMin: function () {
       var v = parseFloat(global.SHENASA_CONFIG.idleTimeoutMin, 10);

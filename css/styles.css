@@ -432,6 +432,8 @@ button.topbar-scope-btn:disabled { opacity: 0.65; cursor: wait; }
 .brand-sub { margin: var(--space-1) 0 0; color: var(--text-muted); font-size: 0.92em; }
 .login-msg { color: var(--danger); font-size: 0.92em; background: rgba(176, 80, 80, 0.08); border: 1px solid rgba(176, 80, 80, 0.3); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); }
 .login-issuer { margin-top: var(--space-4); font-size: 0.86em; }
+.login-warn { margin-top: var(--space-3); color: var(--warning); font-size: 0.9em; background: rgba(194, 133, 71, 0.12); border: 1px solid rgba(194, 133, 71, 0.4); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); }
+.login-warn strong { color: var(--warning); }
 .login-settings { margin: var(--space-3) 0 0; font-size: 0.88em; }
 .csv-preview { margin-top: var(--space-3); max-height: 260px; overflow: auto; }
 
@@ -524,3 +526,38 @@ button.topbar-scope-btn:disabled { opacity: 0.65; cursor: wait; }
 
 /* noscript notice (was an inline style attribute — blocked by strict CSP). */
 .noscript-note { padding: 2rem; font-family: system-ui, sans-serif; }
+
+/* ---- Console / Terminal Mode ---- */
+.console-tabs { display: flex; gap: .5rem; margin-bottom: 1rem; flex-wrap: wrap; }
+.console-quick { display: flex; gap: .4rem; flex-wrap: wrap; align-items: center; margin-bottom: .75rem; }
+.term-screen {
+  background: #0f172a;
+  color: #e2e8f0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: .85rem 1rem;
+  min-height: 320px;
+  max-height: 56vh;
+  overflow-y: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .85rem;
+  line-height: 1.45;
+  margin-bottom: .75rem;
+}
+.term-line { margin: 0 0 .35rem 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; }
+.term-cmd { color: #7dd3fc; font-weight: 600; }
+.term-ok { color: #e2e8f0; }
+.term-info { color: #94a3b8; }
+.term-err { color: #fca5a5; }
+.term-input-row { display: flex; gap: .5rem; align-items: center; }
+.term-prompt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.term-input {
+  flex: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.term-ws-url { flex: 1; min-width: 240px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }

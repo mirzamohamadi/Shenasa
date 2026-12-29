@@ -20,6 +20,13 @@
   function esc(s) { return global.Ui.esc(s); }
   function t(k, v) { return global.t(k, v); }
 
+  function routeEpoch() {
+    return global.App && typeof global.App.routeEpoch === 'function' ? global.App.routeEpoch() : 0;
+  }
+  function isStale(epoch) {
+    return routeEpoch() !== epoch;
+  }
+
   function card(title, innerHtml, extraClass) {
     return '<section class="card ' + (extraClass || '') + '">' +
       (title ? '<h2 class="card-title">' + esc(title) + '</h2>' : '') +
@@ -53,6 +60,50 @@
     return roleDesc(name) || global.Api.attr(group, 'description') || '';
   }
 
+  // ---- Account Policy pure helpers (verified against libs/client/src/group.rs) ----
+  var CRED_RANK = { any: 0, mfa: 1, passkey: 2, attested_passkey: 3 };
+  function isAccountPolicyGroup(g) {
+    return global.Api.attrs(g, 'class').indexOf('account_policy') >= 0;
+  }
+  function computeEffectivePolicy(policyGroups) {
+    var eff = {
+      credential_type_minimum: null,
+      authsession_expiry: null,
+      privilege_expiry: null,
+      auth_password_minimum_length: null,
+      limit_search_max_results: null,
+      limit_search_max_filter_test: null,
+      allow_primary_cred_fallback: null,
+      webauthn_attestation_ca_list: false
+    };
+    for (var i = 0; i < (policyGroups || []).length; i++) {
+      var g = policyGroups[i];
+      var cm = String(global.Api.attr(g, 'credential_type_minimum') || '').toLowerCase();
+      if (cm && Object.prototype.hasOwnProperty.call(CRED_RANK, cm)) {
+        if (!eff.credential_type_minimum || CRED_RANK[cm] > CRED_RANK[eff.credential_type_minimum]) {
+          eff.credential_type_minimum = cm;
+        }
+      }
+      var ae = Number(global.Api.attr(g, 'authsession_expiry'));
+      if (isFinite(ae) && ae > 0 && (eff.authsession_expiry === null || ae < eff.authsession_expiry)) eff.authsession_expiry = ae;
+      var pe = Number(global.Api.attr(g, 'privilege_expiry'));
+      if (isFinite(pe) && pe > 0 && (eff.privilege_expiry === null || pe < eff.privilege_expiry)) eff.privilege_expiry = pe;
+      var pw = Number(global.Api.attr(g, 'auth_password_minimum_length'));
+      if (isFinite(pw) && pw > 0 && (eff.auth_password_minimum_length === null || pw > eff.auth_password_minimum_length)) eff.auth_password_minimum_length = pw;
+      var sm = Number(global.Api.attr(g, 'limit_search_max_results'));
+      if (isFinite(sm) && sm > 0 && (eff.limit_search_max_results === null || sm < eff.limit_search_max_results)) eff.limit_search_max_results = sm;
+      var fm = Number(global.Api.attr(g, 'limit_search_max_filter_test'));
+      if (isFinite(fm) && fm > 0 && (eff.limit_search_max_filter_test === null || fm < eff.limit_search_max_filter_test)) eff.limit_search_max_filter_test = fm;
+      var fb = global.Api.attr(g, 'allow_primary_cred_fallback');
+      if (fb === 'true' || fb === 'false') {
+        // Strictest wins: false overrides true
+        if (eff.allow_primary_cred_fallback === null || fb === 'false') eff.allow_primary_cred_fallback = (fb === 'true');
+      }
+      if (global.Api.attr(g, 'webauthn_attestation_ca_list')) eff.webauthn_attestation_ca_list = true;
+    }
+    return eff;
+  }
+
   var PAGE_SIZE = 15;
 
   var Pages = {};
@@ -61,10 +112,15 @@
   // Dashboard
   // ======================================================================
   Pages.dashboard = async function (root) {
+    var epoch = routeEpoch();
     root.innerHTML = '<h1 class="page-title">' + esc(t('dash.title')) + '</h1>' + global.Ui.spinner();
     try {
       var stats = await global.Api.stats();
-      var analytics = await global.Api.analytics();
+      if (isStale(epoch)) return;
+      var analytics = global.Api.computeAnalytics
+        ? global.Api.computeAnalytics(stats.people, stats.groups)
+        : await global.Api.analytics();
+      if (isStale(epoch)) return;
       var now = Date.now();
       var active = 0, expired = 0, pending = 0;
       for (var i = 0; i < stats.people.length; i++) {
@@ -83,6 +139,7 @@
         domainLabel = global.Api.attr(dom, 'displayname') ||
           global.Api.attr(dom, 'name') || global.Api.attr(dom, 'domain_name') || '';
       } catch (e) { domainLabel = ''; }
+      if (isStale(epoch)) return;
 
       var cards = '<div class="stat-grid">' +
         statCard(t('dash.totalUsers'), stats.totalUsers) +
@@ -133,19 +190,25 @@
   // ======================================================================
   // Users
   // ======================================================================
-  var usersState = { q: '', group: '', page: 1, people: [], groups: [], selected: {} };
+  // `selected` is a null-prototype map: rows are keyed by server-provided
+  // names, and a plain {} would inherit "__proto__"/"constructor" reads
+  // (a crafted name could render spuriously-selected rows and defeat the
+  // unselect delete).
+  var usersState = { q: '', group: '', page: 1, people: [], groups: [], selected: Object.create(null) };
 
   Pages.users = async function (root) {
+    var epoch = routeEpoch();
     usersState.page = 1;
-    usersState.selected = {};
+    usersState.selected = Object.create(null);
     root.innerHTML = '<h1 class="page-title">' + esc(t('users.title')) + '</h1>' + global.Ui.spinner();
     try {
       var results = await Promise.all([global.Api.listPeople(), global.Api.listGroups()]);
+      if (isStale(epoch)) return;
       usersState.people = results[0] || [];
       usersState.groups = results[1] || [];
       renderUsers(root);
     } catch (err) {
-      loadError(root, err, 'people');
+      if (!isStale(epoch)) loadError(root, err, 'people');
     }
   };
 
@@ -240,6 +303,15 @@
         usersState.q = search.value;
         usersState.page = 1;
         renderUsers(root);
+        // The re-render replaces the focused search input (caret + IME
+        // composition would be lost); restore focus with the caret at the
+        // end of the typed query.
+        var again = root.querySelector('[data-users-search]');
+        if (again) {
+          again.focus();
+          var len = String(usersState.q).length;
+          try { again.setSelectionRange(len, len); } catch (e) { /* input types without selection */ }
+        }
       }, 200));
     }
     var groupSel = root.querySelector('[data-users-group]');
@@ -284,7 +356,7 @@
               if (sn) usersState.selected[sn] = true;
             }
           } else {
-            usersState.selected = {};
+            usersState.selected = Object.create(null);
           }
           renderUsers(root);
         });
@@ -306,7 +378,7 @@
       if (bExp) bExp.addEventListener('click', function () { bulkExpiryModal(root); });
       var bClr = root.querySelector('[data-bulk-clear]');
       if (bClr) bClr.addEventListener('click', function () {
-        usersState.selected = {};
+        usersState.selected = Object.create(null);
         renderUsers(root);
       });
       updateBulkBar(root);
@@ -396,7 +468,9 @@
           report.innerHTML = global.Ui.spinner();
           try {
             var g = await global.Api.getGroup(group);
-            var memberSet = {};
+            // Null-prototype map: member names come from the server/CSV and
+            // a plain {} would inherit "__proto__"/"constructor" reads.
+            var memberSet = Object.create(null);
             var members = global.Api.attrs(g, 'member');
             for (var i = 0; i < members.length; i++) memberSet[global.Store.stripDomain(members[i])] = true;
             var adds = [], skips = [];
@@ -732,11 +806,33 @@
     global.Ui.download('shenasa-users.csv', usersToCsv(filtered, canPii), 'text/csv');
   }
   function exportUsersJson(filtered) {
-    global.Ui.download('shenasa-users.json', JSON.stringify(filtered, null, 2), 'application/json');
+    // Export the SAME masked shape the CSV export applies (PII gated by
+    // canReadPii) — dumping the raw server entries would over-share
+    // relative to the UI's own masking if a future server/API returns
+    // more attributes.
+    var canPii = global.Store.canReadPii();
+    var out = [];
+    for (var i = 0; i < filtered.length; i++) {
+      var p = filtered[i];
+      out.push({
+        name: global.Api.attr(p, 'name') || '',
+        displayname: global.Api.attr(p, 'displayname') || '',
+        mail: canPii ? (global.Api.attr(p, 'mail') || '') : '',
+        status: global.Api.accountStatus(p),
+        account_valid_from: global.Api.attr(p, 'account_valid_from') || '',
+        account_expire: global.Api.attr(p, 'account_expire') || ''
+      });
+    }
+    global.Ui.download('shenasa-users.json', JSON.stringify(out, null, 2), 'application/json');
   }
 
   // Naive but quoted-field-aware CSV line parser.
   function parseCsv(text) {
+    // Excel's "CSV UTF-8" writes a BOM: without stripping it, the header
+    // row ("\uFEFFname") is not detected and the import treats the header
+    // as data (junk account creation attempts).
+    text = String(text == null ? '' : text);
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
     var rows = [];
     var row = [];
     var field = '';
@@ -778,9 +874,17 @@
     body.appendChild(preview);
 
     var parsed = [];
+    var MAX_CSV_BYTES = 5 * 1024 * 1024;
+    var submitBtnRef = null;
     fileInput.addEventListener('change', function () {
+      parsed = [];
+      if (submitBtnRef) submitBtnRef.disabled = true;
       var f = fileInput.files && fileInput.files[0];
-      if (!f) return;
+      if (!f) { preview.innerHTML = ''; return; }
+      if (f.size > MAX_CSV_BYTES) {
+        preview.innerHTML = '<p class="error-text">CSV file exceeds the 5 MB safety limit.</p>';
+        return;
+      }
       var reader = new global.FileReader();
       reader.onload = function () {
         var rows = parseCsv(String(reader.result || ''));
@@ -792,6 +896,10 @@
           htmlStr += '<tr><td>' + esc(rows[i][0]) + '</td><td>' + esc(rows[i][1]) + '</td><td>' + esc(rows[i][2]) + '</td></tr>';
         }
         preview.innerHTML = htmlStr + '</tbody></table>' + '<p class="muted">' + rows.length + ' row(s)</p>';
+        if (submitBtnRef) submitBtnRef.disabled = rows.length === 0;
+      };
+      reader.onerror = function () {
+        preview.innerHTML = '<p class="error-text">Could not read the selected file.</p>';
       };
       reader.readAsText(f);
     });
@@ -805,22 +913,29 @@
       wide: true,
       onMount: function (el, close) {
         var submit = el.querySelector('[data-submit]');
-        fileInput.addEventListener('change', function () { submit.disabled = false; });
+        submitBtnRef = submit;
         el.querySelector('[data-cancel]').addEventListener('click', close);
         submit.addEventListener('click', async function () {
           submit.disabled = true;
           var ok = 0;
           var failures = [];
           for (var i = 0; i < parsed.length; i++) {
+            var payload = {
+              name: String(parsed[i][0] || '').trim(),
+              displayname: String(parsed[i][1] || parsed[i][0] || '').trim(),
+              mail: String(parsed[i][2] || '').trim()
+            };
+            var check = global.Validation.personForm(payload);
+            if (!check.ok) {
+              var firstErr = check.errors[Object.keys(check.errors)[0]] || 'validation failed';
+              failures.push((payload.name || '(row ' + (i + 1) + ')') + ': ' + firstErr);
+              continue;
+            }
             try {
-              await global.Api.createPerson({
-                name: String(parsed[i][0] || '').trim(),
-                displayname: String(parsed[i][1] || parsed[i][0] || '').trim(),
-                mail: String(parsed[i][2] || '').trim()
-              });
+              await global.Api.createPerson(payload);
               ok++;
             } catch (err) {
-              failures.push(String(parsed[i][0]) + ': ' + (err && err.message ? err.message : 'error'));
+              failures.push(payload.name + ': ' + (err && err.message ? err.message : 'error'));
             }
           }
           close();
@@ -839,6 +954,7 @@
   // User detail
   // ======================================================================
   Pages.userDetail = async function (root, name) {
+    var epoch = routeEpoch();
     root.setAttribute('data-page', 'user');
     root.innerHTML = '<p><a class="link" href="#/users">← ' + esc(t('common.back')) + '</a></p>' + global.Ui.spinner();
     try {
@@ -849,11 +965,12 @@
         throw e;
       });
       var results = await Promise.all([global.Api.getPerson(name), global.Api.listGroups(), credsP]);
+      if (isStale(epoch)) return;
       var person = results[0];
       var groups = results[1] || [];
       renderUserDetail(root, person, groups, results[2]);
     } catch (err) {
-      loadError(root, err, 'people');
+      if (!isStale(epoch)) loadError(root, err, 'people');
     }
   };
 
@@ -944,9 +1061,11 @@
     var securityCard = card(null, html`
       <div class="kv"><span class="kv-k">${esc(t('user.detail.passkeyCount'))}</span><span class="kv-v">${esc(passkeyCountText)}</span></div>
       <div class="btn-row">
-        ${canManage ? '<button class="btn" data-register-passkey>' + esc(t('user.detail.registerPasskey')) + '</button>' : ''}
-        ${canReset ? '<button class="btn" data-reset-password>' + esc(t('user.detail.resetPassword')) + '</button>' : ''}
-        ${canImpersonate ? '<button class="btn" data-impersonate>' + esc(t('user.detail.impersonate')) + '</button>' : ''}
+        ${canManage ? '<button type="button" class="btn" data-register-passkey>' + esc(t('user.detail.registerPasskey')) + '</button>' : ''}
+        ${canReset ? '<button type="button" class="btn" data-reset-password>' + esc(t('user.detail.resetPassword')) + '</button>' : ''}
+        ${canReset ? '<button type="button" class="btn" data-email-reset>' + esc(t('user.emailReset.btn')) + '</button>' : ''}
+        ${canManage ? '<button type="button" class="btn" data-send-test-msg>' + esc(t('user.testMsg.btn')) + '</button>' : ''}
+        ${canImpersonate ? '<button type="button" class="btn" data-impersonate>' + esc(t('user.detail.impersonate')) + '</button>' : ''}
       </div>
       ${canManage ? '<label class="check"><input type="checkbox" data-passkey-only ' + (passkeyOnly ? 'checked' : '') + '/> ' +
         esc(t('user.detail.passkeyOnly')) + '</label>' : ''}`);
@@ -970,9 +1089,533 @@
       '<p><a class="link" href="' + esc(recoverHref) + '" target="_blank" rel="noopener noreferrer">' +
       esc(t('user.recovery.open')) + '</a></p>') : '';
 
+    // Phase 3: SSH public keys + POSIX/Unix extension + Active Sessions (UAT)
+    var sshKeys = global.Api.attrs(person, 'ssh_publickey');
+    var canUnix = global.Store.canManageUnix && global.Store.canManageUnix();
+    var sshRows = sshKeys.length
+      ? '<ul class="token-list">' + sshKeys.map(function (entry) {
+          var s = String(entry || '');
+          var sp = s.indexOf(':');
+          var tag = sp > 0 ? s.slice(0, sp).trim() : '';
+          var keyPreview = sp > 0 ? s.slice(sp + 1).trim() : s;
+          return '<li><code>' + esc(tag || 'key') + '</code> <span class="muted break-all">' +
+            esc(keyPreview.slice(0, 72) + (keyPreview.length > 72 ? '…' : '')) + '</span> ' +
+            (canUnix && tag ? '<button type="button" class="btn btn-sm btn-danger" data-ssh-del="' + esc(tag) + '">' + esc(t('common.delete')) + '</button>' : '') +
+            '</li>';
+        }).join('') + '</ul>'
+      : '<p class="muted">' + esc(t('user.ssh.empty')) + '</p>';
+    var sshCard = card(t('user.ssh.title'), sshRows +
+      (canUnix ? '<p><button type="button" class="btn btn-sm" data-ssh-add>' + esc(t('user.ssh.add')) + '</button></p>' : ''));
+
+    var gidVal = global.Api.attr(person, 'gidnumber') || '';
+    var shellVal = global.Api.attr(person, 'loginshell') || '';
+    var isPosix = global.Api.attrs(person, 'class').indexOf('posixaccount') >= 0 || !!gidVal;
+    var unixCard = card(t('user.unix.title'), html`
+      <div class="kv"><span class="kv-k">POSIX</span><span class="kv-v">${global.Ui.badge(isPosix ? t('common.enabled') : t('common.disabled'), isPosix ? 'ok' : 'muted')}</span></div>
+      <div class="kv"><span class="kv-k">GID</span><span class="kv-v"><code>${esc(gidVal || '—')}</code></span></div>
+      <div class="kv"><span class="kv-k">Shell</span><span class="kv-v"><code>${esc(shellVal || '—')}</code></span></div>
+      ${canUnix ? '<div class="btn-row"><button type="button" class="btn btn-sm" data-unix-edit>' + esc(t('user.unix.enable')) + '</button>' +
+        (isPosix ? '<button type="button" class="btn btn-sm" data-unix-pw-set>' + esc(t('user.unix.pwSet')) + '</button>' +
+          '<button type="button" class="btn btn-sm btn-danger" data-unix-pw-clear>' + esc(t('user.unix.pwClear')) + '</button>' : '') +
+        '</div>' : ''}`);
+
+    var uatCard = canManage ? card(t('sessions.all'), '<div data-user-uats>' + global.Ui.spinner() + '</div>') : '';
+
+    // Security Policies card (real Kanidm account_policy groups + account lock/unlock)
+    var canPolicyAdmin = global.Store.canManageAccountPolicy && global.Store.canManageAccountPolicy();
+    var allPolicyGroups = groups.filter(isAccountPolicyGroup);
+    var userPolicyGroups = allPolicyGroups.filter(function (g) {
+      var gn = global.Api.attr(g, 'name') || '';
+      return memberships.indexOf(gn) >= 0;
+    });
+    var assignablePolicyGroups = allPolicyGroups.filter(function (g) {
+      var gn = global.Api.attr(g, 'name') || '';
+      return gn && memberships.indexOf(gn) < 0;
+    });
+    var effPol = computeEffectivePolicy(userPolicyGroups);
+    var polChipsHtml = userPolicyGroups.length
+      ? userPolicyGroups.map(function (g) {
+          var gn = global.Api.attr(g, 'name') || '';
+          return global.Ui.chip('<a class="link" href="#/groups/' + encodeURIComponent(gn) + '">' + esc(gn) + '</a>', {
+            value: gn, removable: canGroups
+          });
+        }).join(' ')
+      : '<p class="muted">' + esc(t('user.policy.none')) + '</p>';
+    var effSummary = userPolicyGroups.length ? (
+      '<div class="kv"><span class="kv-k">' + esc(t('group.policy.credMin')) + '</span><span class="kv-v">' + global.Ui.badge(effPol.credential_type_minimum || 'default', effPol.credential_type_minimum && effPol.credential_type_minimum !== 'any' ? 'ok' : 'muted') + '</span></div>' +
+      '<div class="kv"><span class="kv-k">' + esc(t('group.policy.authExpiry')) + '</span><span class="kv-v"><code>' + esc(effPol.authsession_expiry != null ? effPol.authsession_expiry + 's' : 'default') + '</code></span></div>' +
+      '<div class="kv"><span class="kv-k">' + esc(t('group.policy.privExpiry')) + '</span><span class="kv-v"><code>' + esc(effPol.privilege_expiry != null ? effPol.privilege_expiry + 's' : 'default') + '</code></span></div>' +
+      '<div class="kv"><span class="kv-k">' + esc(t('group.policy.pwMinLen')) + '</span><span class="kv-v"><code>' + esc(effPol.auth_password_minimum_length != null ? String(effPol.auth_password_minimum_length) : 'default') + '</code></span></div>' +
+      (effPol.limit_search_max_results != null ? '<div class="kv"><span class="kv-k">' + esc(t('group.policy.searchMax')) + '</span><span class="kv-v"><code>' + esc(String(effPol.limit_search_max_results)) + '</code></span></div>' : '') +
+      (effPol.webauthn_attestation_ca_list ? '<div class="kv"><span class="kv-k">' + esc(t('group.policy.webauthnCa')) + '</span><span class="kv-v">' + global.Ui.badge('enforced', 'info') + '</span></div>' : '')
+    ) : '';
+    var assignPolRow = canGroups && assignablePolicyGroups.length
+      ? '<div class="inline-form"><select class="input" data-assign-policy-sel aria-label="' + esc(t('user.policy.assign')) + '">' +
+        assignablePolicyGroups.map(function (g) {
+          var gn = global.Api.attr(g, 'name') || '';
+          return '<option value="' + esc(gn) + '">' + esc(gn) + '</option>';
+        }).join('') +
+        '</select><button type="button" class="btn btn-sm btn-primary" data-assign-policy-btn>' + esc(t('user.policy.assignBtn')) + '</button></div>'
+      : '';
+    var policyActions = '<div class="btn-row">' +
+      (canGroups && canPolicyAdmin ? '<button type="button" class="btn btn-sm" data-create-policy-btn>' + esc(t('user.policy.createNew')) + '</button>' : '') +
+      (canManage ? '<button type="button" class="btn btn-sm btn-danger" data-user-lock>' + esc(t('user.policy.lock')) + '</button>' : '') +
+      (canManage && global.Api.attr(person, 'account_expire') ? '<button type="button" class="btn btn-sm" data-user-unlock>' + esc(t('user.policy.unlock')) + '</button>' : '') +
+      '</div>';
+    var userPolicyCard = card(t('user.policy.title'),
+      '<p class="help">' + esc(t('user.policy.help')) + '</p>' +
+      '<div class="chip-row" data-user-policy-chips>' + polChipsHtml + '</div>' +
+      effSummary + assignPolRow + policyActions);
+
+    var canRadius = global.Store.canManageRadius && global.Store.canManageRadius();
+    var radiusCard = canRadius ? card(t('user.radius.title'),
+      '<p class="help">' + esc(t('user.radius.help')) + '</p>' +
+      '<div class="btn-row">' +
+        '<button type="button" class="btn btn-sm" data-radius-show>' + esc(t('user.radius.show')) + '</button>' +
+        '<button type="button" class="btn btn-sm btn-primary" data-radius-regen>' + esc(t('user.radius.regen')) + '</button>' +
+        '<button type="button" class="btn btn-sm btn-danger" data-radius-del>' + esc(t('user.radius.delete')) + '</button>' +
+      '</div><div data-radius-out></div>') : '';
+
+    var canCerts = global.Store.canManageCerts && global.Store.canManageCerts();
+    var certsCard = canCerts ? card(t('user.certs.title'),
+      '<div data-user-certs>' + global.Ui.spinner() + '</div>' +
+      '<div class="btn-row"><button type="button" class="btn btn-sm" data-cert-add>' + esc(t('user.certs.add')) + '</button></div>') : '';
+
+    var identifyCard = (canReset || canImpersonate) ? card(t('user.identify.title'),
+      '<div class="btn-row">' +
+        '<button type="button" class="btn btn-sm" data-idv-start>' + esc(t('user.identify.start')) + '</button>' +
+        '<button type="button" class="btn btn-sm" data-idv-display>' + esc(t('user.identify.display')) + '</button>' +
+      '</div>' +
+      '<div class="inline-form">' +
+        '<input class="input" type="number" data-idv-code placeholder="' + esc(t('user.identify.code')) + '" aria-label="' + esc(t('user.identify.code')) + '"/>' +
+        '<button type="button" class="btn btn-sm btn-primary" data-idv-submit>' + esc(t('user.identify.submit')) + '</button>' +
+      '</div><div data-idv-out></div>') : '';
+
+    var appPwdCard = canManage ? card(t('user.appPwd.title'),
+      '<div class="btn-row">' +
+        '<button type="button" class="btn btn-sm btn-primary" data-apppwd-create>' + esc(t('user.appPwd.create')) + '</button>' +
+        '<button type="button" class="btn btn-sm btn-danger" data-apppwd-del>' + esc(t('user.appPwd.deleteId')) + '</button>' +
+      '</div>') : '';
+
     root.innerHTML = '<p><a class="link" href="#/users">← ' + esc(t('common.back')) + '</a></p>' +
-      title + '<div class="grid-2">' + infoCard + securityCard + '</div>' + groupsCard +
-      (credsCard || '') + recoveryCard;
+      title + '<div class="grid-2">' + infoCard + securityCard + '</div>' +
+      userPolicyCard + groupsCard +
+      '<div class="grid-2">' + sshCard + unixCard + '</div>' +
+      '<div class="grid-2">' + radiusCard + certsCard + '</div>' +
+      '<div class="grid-2">' + identifyCard + appPwdCard + '</div>' +
+      (credsCard || '') + uatCard + recoveryCard;
+
+    // Wire Email credential-reset + Test message
+    var emailResetBtn = root.querySelector('[data-email-reset]');
+    if (emailResetBtn) emailResetBtn.addEventListener('click', function () {
+      var body = '<p class="help">' + esc(t('user.emailReset.help')) + '</p><form novalidate>' +
+        global.Ui.fieldHtml({ name: 'email', label: t('users.field.mail'), type: 'email', value: mail || '' }) +
+        global.Ui.fieldHtml({ name: 'ttl', label: 'TTL (seconds)', type: 'number', value: '3600' }) +
+        '</form>';
+      var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+        '<button type="button" class="btn btn-primary" data-submit>' + esc(t('user.emailReset.btn')) + '</button>';
+      global.Ui.openModal({
+        title: t('user.emailReset.title'), body: body, footer: foot,
+        onMount: function (el, close) {
+          el.querySelector('[data-cancel]').addEventListener('click', close);
+          el.querySelector('[data-submit]').addEventListener('click', async function () {
+            var em = el.querySelector('[name=email]').value.trim();
+            var ttl = el.querySelector('[name=ttl]').value.trim();
+            try {
+              var mid = await global.Api.sendCredentialResetEmail(name, { email: em || undefined, ttl: ttl || 3600 });
+              close();
+              global.Ui.toast(t('user.emailReset.sent', { id: String(mid || 'ok') }), 'success', 7000);
+            } catch (err) { global.Ui.handleError(err, 'people'); }
+          });
+        }
+      });
+    });
+
+    var testMsgBtn = root.querySelector('[data-send-test-msg]');
+    if (testMsgBtn) testMsgBtn.addEventListener('click', async function () {
+      testMsgBtn.disabled = true;
+      try {
+        var mid = await global.Api.sendTestMessage(name);
+        global.Ui.toast(t('user.testMsg.sent', { id: String(mid || 'ok') }), 'success', 6500);
+      } catch (err) { global.Ui.handleError(err, 'people'); }
+      finally { testMsgBtn.disabled = false; }
+    });
+
+    // Wire POSIX password set / clear
+    var unixPwSet = root.querySelector('[data-unix-pw-set]');
+    if (unixPwSet) unixPwSet.addEventListener('click', function () {
+      var body = '<form novalidate>' + global.Ui.fieldHtml({ name: 'pw', label: t('user.unix.pwPrompt'), type: 'password', required: true }) + '</form>';
+      var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+        '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.save')) + '</button>';
+      global.Ui.openModal({
+        title: t('user.unix.pwSet'), body: body, footer: foot,
+        onMount: function (el, close) {
+          el.querySelector('[data-cancel]').addEventListener('click', close);
+          el.querySelector('[data-submit]').addEventListener('click', async function () {
+            var pw = el.querySelector('[name=pw]').value;
+            if (!pw) { global.Ui.toast('Password is required.', 'error'); return; }
+            try {
+              await global.Api.setPersonUnixPassword(name, pw);
+              close();
+              global.Ui.toast(t('common.saved'), 'success');
+            } catch (err) { global.Ui.handleError(err, 'people'); }
+          });
+        }
+      });
+    });
+    var unixPwClr = root.querySelector('[data-unix-pw-clear]');
+    if (unixPwClr) unixPwClr.addEventListener('click', function () {
+      global.Ui.confirmDialog('Remove POSIX password for "' + name + '"?', async function () {
+        try {
+          await global.Api.deletePersonUnixPassword(name);
+          global.Ui.toast(t('common.deleted'), 'success');
+        } catch (err) { global.Ui.handleError(err, 'people'); }
+      }, { danger: true, confirmLabel: t('common.delete') });
+    });
+
+    // Wire RADIUS secret show / regen / delete
+    var radOut = root.querySelector('[data-radius-out]');
+    var radShow = root.querySelector('[data-radius-show]');
+    if (radShow) radShow.addEventListener('click', async function () {
+      try {
+        var sec = await global.Api.getPersonRadius(name);
+        radOut.innerHTML = sec
+          ? '<p><code>' + esc(String(sec)) + '</code> <button type="button" class="btn btn-sm" data-rad-copy>' + esc(t('common.copy')) + '</button></p>'
+          : '<p class="muted">' + esc(t('user.radius.none')) + '</p>';
+        var cp = radOut.querySelector('[data-rad-copy]');
+        if (cp) cp.addEventListener('click', function () { global.Ui.copyText(String(sec)); });
+      } catch (err) { global.Ui.handleError(err, 'people'); }
+    });
+    var radRegen = root.querySelector('[data-radius-regen]');
+    if (radRegen) radRegen.addEventListener('click', function () {
+      global.Ui.confirmDialog('Generate/rotate RADIUS secret for "' + name + '"?', async function () {
+        try {
+          var sec = await global.Api.regeneratePersonRadius(name);
+          radOut.innerHTML = '<p><code>' + esc(String(sec || '')) + '</code></p>';
+          global.Ui.toast(t('common.saved'), 'success');
+        } catch (err) { global.Ui.handleError(err, 'people'); }
+      }, { confirmLabel: t('user.radius.regen') });
+    });
+    var radDel = root.querySelector('[data-radius-del]');
+    if (radDel) radDel.addEventListener('click', function () {
+      global.Ui.confirmDialog('Delete RADIUS secret for "' + name + '"?', async function () {
+        try {
+          await global.Api.deletePersonRadius(name);
+          radOut.innerHTML = '<p class="muted">' + esc(t('user.radius.none')) + '</p>';
+          global.Ui.toast(t('common.deleted'), 'success');
+        } catch (err) { global.Ui.handleError(err, 'people'); }
+      }, { danger: true, confirmLabel: t('common.delete') });
+    });
+
+    // Wire Client Certificates (X.509)
+    var certsBox = root.querySelector('[data-user-certs]');
+    if (certsBox && global.Api.listPersonCertificates) {
+      var certEpoch = routeEpoch();
+      global.Api.listPersonCertificates(name).then(function (certs) {
+        if (isStale(certEpoch)) return;
+        certs = certs || [];
+        if (!certs.length) {
+          certsBox.innerHTML = '<p class="muted">' + esc(t('user.certs.empty')) + '</p>';
+          return;
+        }
+        certsBox.innerHTML = '<ul class="token-list">' + certs.map(function (c) {
+          var u = global.Api.attr(c, 'uuid') || '';
+          var dn = global.Api.attr(c, 'certificate') || global.Api.attr(c, 'name') || u;
+          return '<li><code>' + esc(u) + '</code> <span class="muted break-all">' + esc(String(dn).slice(0, 80)) + '</span></li>';
+        }).join('') + '</ul>';
+      }).catch(function () {
+        if (!isStale(certEpoch)) certsBox.innerHTML = '<p class="muted">' + esc(t('user.certs.empty')) + '</p>';
+      });
+    }
+    var certAdd = root.querySelector('[data-cert-add]');
+    if (certAdd) certAdd.addEventListener('click', function () {
+      var body = '<form novalidate>' + global.Ui.fieldHtml({ name: 'pem', label: t('user.certs.pem'), required: true,
+        input: '<textarea class="input" id="f-pem" name="pem" rows="6" placeholder="-----BEGIN CERTIFICATE-----"></textarea>' }) + '</form>';
+      var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+        '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.save')) + '</button>';
+      global.Ui.openModal({
+        title: t('user.certs.add'), body: body, footer: foot, wide: true,
+        onMount: function (el, close) {
+          el.querySelector('[data-cancel]').addEventListener('click', close);
+          el.querySelector('[data-submit]').addEventListener('click', async function () {
+            var pem = el.querySelector('[name=pem]').value.trim();
+            if (!pem) { global.Ui.toast('Certificate PEM is required.', 'error'); return; }
+            try {
+              await global.Api.addPersonCertificate(name, pem);
+              close();
+              global.Ui.toast(t('common.saved'), 'success');
+              Pages.userDetail(root, name);
+            } catch (err) { global.Ui.handleError(err, 'people'); }
+          });
+        }
+      });
+    });
+
+    // Wire Helpdesk Identity Verification (POST /v1/person/{id}/_identify_user)
+    var idvOut = root.querySelector('[data-idv-out]');
+    function renderIdv(res) {
+      if (!idvOut) return;
+      if (typeof res === 'string') {
+        idvOut.innerHTML = '<p><strong>' + esc(res) + '</strong></p>';
+      } else if (res && res.ProvideCode) {
+        idvOut.innerHTML = '<p>Step ' + esc(String(res.ProvideCode.step)) + ' — read this code to user: <code>' + esc(String(res.ProvideCode.totp)) + '</code></p>';
+      } else {
+        idvOut.innerHTML = '<pre class="log-box">' + esc(JSON.stringify(res, null, 2)) + '</pre>';
+      }
+    }
+    var idvStart = root.querySelector('[data-idv-start]');
+    if (idvStart) idvStart.addEventListener('click', async function () {
+      try { renderIdv(await global.Api.identifyUser(name, 'Start')); }
+      catch (err) { global.Ui.handleError(err, 'people'); }
+    });
+    var idvDisp = root.querySelector('[data-idv-display]');
+    if (idvDisp) idvDisp.addEventListener('click', async function () {
+      try { renderIdv(await global.Api.identifyUser(name, 'DisplayCode')); }
+      catch (err) { global.Ui.handleError(err, 'people'); }
+    });
+    var idvSub = root.querySelector('[data-idv-submit]');
+    if (idvSub) idvSub.addEventListener('click', async function () {
+      var code = parseInt(root.querySelector('[data-idv-code]').value, 10);
+      if (!isFinite(code)) { global.Ui.toast('Enter the numeric verification code.', 'error'); return; }
+      try { renderIdv(await global.Api.identifyUser(name, { SubmitCode: { other_totp: code } })); }
+      catch (err) { global.Ui.handleError(err, 'people'); }
+    });
+
+    // Wire Application Passwords (/scim/v1/Person/{id}/Application/*)
+    var appPwdCreate = root.querySelector('[data-apppwd-create]');
+    if (appPwdCreate) appPwdCreate.addEventListener('click', async function () {
+      var appsList = [];
+      try {
+        var resp = await global.Api.listApplications();
+        appsList = (resp && resp.Resources) ? resp.Resources : (Array.isArray(resp) ? resp : []);
+      } catch (e) { appsList = []; }
+      var appField = appsList.length
+        ? global.Ui.fieldHtml({ name: 'appUuid', label: t('user.appPwd.app'), required: true,
+            input: '<select class="input" id="f-appUuid" name="appUuid">' +
+              appsList.map(function (a) {
+                var id = a.id || a.uuid || '';
+                var lbl = a.displayname || a.name || id;
+                return '<option value="' + esc(id) + '">' + esc(lbl) + '</option>';
+              }).join('') + '</select>' })
+        : global.Ui.fieldHtml({ name: 'appUuid', label: 'Application UUID', required: true, placeholder: '00000000-0000-0000-0000-000000000000' });
+      var body = '<form novalidate>' + appField +
+        global.Ui.fieldHtml({ name: 'label', label: t('user.appPwd.label'), required: true, placeholder: 'mail-client' }) + '</form>';
+      var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+        '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.create')) + '</button>';
+      global.Ui.openModal({
+        title: t('user.appPwd.create'), body: body, footer: foot,
+        onMount: function (el, close) {
+          el.querySelector('[data-cancel]').addEventListener('click', close);
+          el.querySelector('[data-submit]').addEventListener('click', async function () {
+            var appUuid = el.querySelector('[name=appUuid]').value.trim();
+            var label = el.querySelector('[name=label]').value.trim();
+            if (!appUuid || !label) { global.Ui.toast('Application and label are required.', 'error'); return; }
+            try {
+              var created = await global.Api.createPersonAppPassword(name, appUuid, label);
+              close();
+              var sec = created && created.secret ? String(created.secret) : '';
+              var m = global.Ui.openModal({
+                title: t('user.appPwd.title'),
+                body: '<p><strong>' + esc(t('user.appPwd.once')) + '</strong></p>' +
+                  '<p>UUID: <code>' + esc(String(created && created.uuid || '')) + '</code></p>' +
+                  '<p><code class="break-all">' + esc(sec) + '</code></p>' +
+                  '<button type="button" class="btn" data-copy-apw>' + esc(t('common.copy')) + '</button>',
+                wide: true, sticky: true
+              });
+              var cp = m.el.querySelector('[data-copy-apw]');
+              if (cp) cp.addEventListener('click', function () { global.Ui.copyText(sec); });
+            } catch (err) { global.Ui.handleError(err, 'people'); }
+          });
+        }
+      });
+    });
+    var appPwdDel = root.querySelector('[data-apppwd-del]');
+    if (appPwdDel) appPwdDel.addEventListener('click', function () {
+      var body = '<form novalidate>' + global.Ui.fieldHtml({ name: 'pwUuid', label: 'Application password UUID', required: true }) + '</form>';
+      var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+        '<button type="button" class="btn btn-danger" data-submit>' + esc(t('common.revoke')) + '</button>';
+      global.Ui.openModal({
+        title: t('user.appPwd.deleteId'), body: body, footer: foot,
+        onMount: function (el, close) {
+          el.querySelector('[data-cancel]').addEventListener('click', close);
+          el.querySelector('[data-submit]').addEventListener('click', async function () {
+            var u = el.querySelector('[name=pwUuid]').value.trim();
+            if (!u) return;
+            try {
+              await global.Api.deletePersonAppPassword(name, u);
+              close();
+              global.Ui.toast(t('common.deleted'), 'success');
+            } catch (err) { global.Ui.handleError(err, 'people'); }
+          });
+        }
+      });
+    });
+
+    // Wire User Security Policy actions
+    var polChipRem = root.querySelectorAll('[data-user-policy-chips] [data-remove]');
+    for (var pr = 0; pr < polChipRem.length; pr++) {
+      (function (btn) {
+        btn.addEventListener('click', async function () {
+          var g = btn.closest('.chip').getAttribute('data-value');
+          try {
+            await global.Api.removePersonFromGroup(name, g);
+            global.Ui.toast(t('common.saved'), 'success');
+            Pages.userDetail(root, name);
+          } catch (err) { global.Ui.handleError(err, 'groups'); }
+        });
+      })(polChipRem[pr]);
+    }
+    var assignPolBtn = root.querySelector('[data-assign-policy-btn]');
+    if (assignPolBtn) assignPolBtn.addEventListener('click', async function () {
+      var sel = root.querySelector('[data-assign-policy-sel]');
+      if (!sel || !sel.value) return;
+      try {
+        await global.Api.addPersonToGroup(name, sel.value);
+        global.Ui.toast(t('common.saved'), 'success');
+        Pages.userDetail(root, name);
+      } catch (err) { global.Ui.handleError(err, 'groups'); }
+    });
+    var createPolBtn = root.querySelector('[data-create-policy-btn]');
+    if (createPolBtn) createPolBtn.addEventListener('click', function () {
+      var body = '<form data-new-pol-form novalidate>' +
+        global.Ui.fieldHtml({ name: 'groupName', label: 'Policy group name', required: true, placeholder: 'policy_strict_' + name }) +
+        global.Ui.fieldHtml({ name: 'credMin', label: t('group.policy.credMin'), input: '<select class="input" id="f-credMin" name="credMin"><option value="">(server default)</option><option value="any">any</option><option value="mfa">mfa</option><option value="passkey">passkey</option><option value="attested_passkey">attested_passkey</option></select>' }) +
+        global.Ui.fieldHtml({ name: 'authExpiry', label: t('group.policy.authExpiry'), type: 'number', placeholder: '28800' }) +
+        global.Ui.fieldHtml({ name: 'privExpiry', label: t('group.policy.privExpiry'), type: 'number', placeholder: '600' }) +
+        global.Ui.fieldHtml({ name: 'pwMinLen', label: t('group.policy.pwMinLen'), type: 'number', placeholder: '14' }) +
+        '</form>';
+      var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+        '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.create')) + '</button>';
+      global.Ui.openModal({
+        title: t('user.policy.createTitle'), body: body, footer: foot,
+        onMount: function (el, close) {
+          el.querySelector('[data-cancel]').addEventListener('click', close);
+          el.querySelector('[data-submit]').addEventListener('click', async function () {
+            var gn = el.querySelector('[name=groupName]').value.trim();
+            var v = global.Validation.username(gn);
+            if (!v.ok) { global.Ui.showFieldErrors(el, { groupName: v.message }); return; }
+            var cm = el.querySelector('[name=credMin]').value;
+            var ae = el.querySelector('[name=authExpiry]').value.trim();
+            var pe = el.querySelector('[name=privExpiry]').value.trim();
+            var pw = el.querySelector('[name=pwMinLen]').value.trim();
+            try {
+              await global.Api.createGroup({ name: gn, description: 'Account security policy group' });
+              await global.Api.enableGroupAccountPolicy(gn);
+              if (cm) await global.Api.putGroupAttr(gn, 'credential_type_minimum', [cm]);
+              if (ae) await global.Api.putGroupAttr(gn, 'authsession_expiry', [ae]);
+              if (pe) await global.Api.putGroupAttr(gn, 'privilege_expiry', [pe]);
+              if (pw) await global.Api.putGroupAttr(gn, 'auth_password_minimum_length', [pw]);
+              await global.Api.addPersonToGroup(name, gn);
+              close();
+              global.Ui.toast(t('common.saved'), 'success');
+              Pages.userDetail(root, name);
+            } catch (err) { global.Ui.handleError(err, 'groups'); }
+          });
+        }
+      });
+    });
+    var lockBtn = root.querySelector('[data-user-lock]');
+    if (lockBtn) lockBtn.addEventListener('click', function () {
+      global.Ui.confirmDialog(t('user.policy.lock.confirm', { name: name }), async function () {
+        try {
+          await global.Api.updatePerson(name, { expire: new Date().toISOString() });
+          global.Ui.toast(t('common.saved'), 'success');
+          Pages.userDetail(root, name);
+        } catch (err) { global.Ui.handleError(err, 'people'); }
+      }, { danger: true, confirmLabel: t('user.policy.lock') });
+    });
+    var unlockBtn = root.querySelector('[data-user-unlock]');
+    if (unlockBtn) unlockBtn.addEventListener('click', function () {
+      global.Ui.confirmDialog(t('user.policy.unlock.confirm', { name: name }), async function () {
+        try {
+          await global.Api.updatePerson(name, { expire: [] });
+          global.Ui.toast(t('common.saved'), 'success');
+          Pages.userDetail(root, name);
+        } catch (err) { global.Ui.handleError(err, 'people'); }
+      }, { confirmLabel: t('user.policy.unlock') });
+    });
+
+    // Wire SSH key add/delete
+    var sshAddBtn = root.querySelector('[data-ssh-add]');
+    if (sshAddBtn) sshAddBtn.addEventListener('click', function () {
+      var body = '<form data-ssh-form novalidate>' +
+        global.Ui.fieldHtml({ name: 'tag', label: t('user.ssh.tag'), required: true, placeholder: 'laptop' }) +
+        global.Ui.fieldHtml({ name: 'key', label: t('user.ssh.key'), required: true, placeholder: 'ssh-ed25519 AAAA...' }) +
+        '</form>';
+      var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+        '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.save')) + '</button>';
+      global.Ui.openModal({
+        title: t('user.ssh.add'), body: body, footer: foot,
+        onMount: function (el, close) {
+          el.querySelector('[data-cancel]').addEventListener('click', close);
+          el.querySelector('[data-submit]').addEventListener('click', async function () {
+            var tag = el.querySelector('[name=tag]').value.trim();
+            var pub = el.querySelector('[name=key]').value.trim();
+            if (!tag || !pub) { global.Ui.toast('Tag and public key are required.', 'error'); return; }
+            try {
+              await global.Api.addPersonSshKey(name, tag, pub);
+              close();
+              global.Ui.toast(t('common.saved'), 'success');
+              Pages.userDetail(root, name);
+            } catch (err) { global.Ui.handleError(err, 'people'); }
+          });
+        }
+      });
+    });
+    var sshDelBtns = root.querySelectorAll('[data-ssh-del]');
+    for (var sd = 0; sd < sshDelBtns.length; sd++) {
+      (function (btn) {
+        btn.addEventListener('click', function () {
+          var tag = btn.getAttribute('data-ssh-del');
+          global.Ui.confirmDialog('Delete SSH key "' + tag + '"?', async function () {
+            try {
+              await global.Api.deletePersonSshKey(name, tag);
+              global.Ui.toast(t('common.deleted'), 'success');
+              Pages.userDetail(root, name);
+            } catch (err) { global.Ui.handleError(err, 'people'); }
+          }, { danger: true, confirmLabel: t('common.delete') });
+        });
+      })(sshDelBtns[sd]);
+    }
+
+    // Wire POSIX/Unix modal
+    var unixBtn = root.querySelector('[data-unix-edit]');
+    if (unixBtn) unixBtn.addEventListener('click', function () {
+      var body = '<form data-unix-form novalidate>' +
+        global.Ui.fieldHtml({ name: 'gidnumber', label: t('user.unix.gid'), type: 'number', value: gidVal }) +
+        global.Ui.fieldHtml({ name: 'shell', label: t('user.unix.shell'), value: shellVal, placeholder: '/bin/bash' }) +
+        '</form>';
+      var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+        '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.save')) + '</button>';
+      global.Ui.openModal({
+        title: t('user.unix.title'), body: body, footer: foot,
+        onMount: function (el, close) {
+          el.querySelector('[data-cancel]').addEventListener('click', close);
+          el.querySelector('[data-submit]').addEventListener('click', async function () {
+            var gid = el.querySelector('[name=gidnumber]').value.trim();
+            var shell = el.querySelector('[name=shell]').value.trim();
+            try {
+              await global.Api.extendPersonUnix(name, { gidnumber: gid || undefined, shell: shell || undefined });
+              close();
+              global.Ui.toast(t('common.saved'), 'success');
+              Pages.userDetail(root, name);
+            } catch (err) { global.Ui.handleError(err, 'people'); }
+          });
+        }
+      });
+    });
+
+    // Load active UAT sessions asynchronously (403-tolerant)
+    var uatBox = root.querySelector('[data-user-uats]');
+    if (uatBox && global.Api.listUserAuthTokens) {
+      var uatEpoch = routeEpoch();
+      global.Api.listUserAuthTokens(name).then(function (uats) {
+        if (isStale(uatEpoch)) return;
+        renderUatList(uatBox, name, uats || [], function () { Pages.userDetail(root, name); });
+      }).catch(function () {
+        if (!isStale(uatEpoch)) uatBox.innerHTML = '<p class="muted">' + esc(t('sessions.all.empty')) + '</p>';
+      });
+    }
 
     // Wire
     var editBtn = root.querySelector('[data-edit-user]');
@@ -1026,34 +1669,43 @@
     // admins bootstrap another person's credentials — Kanidm has no API for
     // an admin to register a passkey onto another user's account directly
     // (by design, the private key never leaves the user's device).
+    //
+    // A confirmation interstitial comes FIRST: the upstream intent route is
+    // a state-changing GET, so a stray click should never silently mint a
+    // credential-reset token.
     function issueResetLink(modalTitle) {
-      return async function () {
-        try {
-          var res = await global.Api.resetPassword(name);
-          var token = res && (res.token || res.intent_id || res.intentToken || '');
-          var link = token
-            ? global.ShenaConfig.oauthBase() + '/ui/reset?token=' + encodeURIComponent(String(token))
-            : '';
-          var body = link
-            ? '<p>Share this one-time credential-reset link with the user:</p>' +
-              '<p><code class="break-all">' + esc(link) + '</code></p>' +
-              '<button class="btn" data-copy-link>' + esc(t('common.copy')) + '</button>' +
-              (qrSvg(link) ? '<p class="muted">' + esc(t('resetlink.scan')) + '</p><div class="qr-box">' + qrSvg(link) + '</div>' : '')
-            : '<p>Credential-reset intent created. Server response:</p><pre class="log-box">' + esc(JSON.stringify(res, null, 2)) + '</pre>';
-          var m = global.Ui.openModal({ title: modalTitle, body: body, wide: true });
-          var copyBtn = m.el.querySelector('[data-copy-link]');
-          if (copyBtn) copyBtn.addEventListener('click', function () { global.Ui.copyText(link); });
-        } catch (err) {
-          if (err && (err.status === 404 || err.status === 501 || err.status === 405)) {
-            global.Ui.openModal({
-              title: modalTitle,
-              body: '<p>This Kanidm version does not expose credential intents over the REST API. Use the CLI instead:</p>' +
-                '<pre class="log-box">kanidm person credential reset ' + esc(name) + '</pre>'
-            });
-          } else {
-            global.Ui.handleError(err, 'people');
-          }
-        }
+      return function () {
+        global.Ui.confirmDialog(
+          t('user.detail.reset.confirm', { name: name }),
+          async function () {
+            try {
+              var res = await global.Api.resetPassword(name);
+              var token = res && (res.token || res.intent_id || res.intentToken || '');
+              var link = token
+                ? global.ShenaConfig.oauthBase() + '/ui/reset?token=' + encodeURIComponent(String(token))
+                : '';
+              var body = link
+                ? '<p>Share this one-time credential-reset link with the user:</p>' +
+                  '<p><code class="break-all">' + esc(link) + '</code></p>' +
+                  '<button class="btn" data-copy-link>' + esc(t('common.copy')) + '</button>' +
+                  (qrSvg(link) ? '<p class="muted">' + esc(t('resetlink.scan')) + '</p><div class="qr-box">' + qrSvg(link) + '</div>' : '')
+                : '<p>Credential-reset intent created. Server response:</p><pre class="log-box">' + esc(JSON.stringify(res, null, 2)) + '</pre>';
+              var m = global.Ui.openModal({ title: modalTitle, body: body, wide: true });
+              var copyBtn = m.el.querySelector('[data-copy-link]');
+              if (copyBtn) copyBtn.addEventListener('click', function () { global.Ui.copyText(link); });
+            } catch (err) {
+              if (err && (err.status === 404 || err.status === 501 || err.status === 405)) {
+                global.Ui.openModal({
+                  title: modalTitle,
+                  body: '<p>This Kanidm version does not expose credential intents over the REST API. Use the CLI instead:</p>' +
+                    '<pre class="log-box">kanidm person credential reset ' + esc(name) + '</pre>'
+                });
+              } else {
+                global.Ui.handleError(err, 'people');
+              }
+            }
+          },
+          { danger: true, confirmLabel: t('common.confirm') });
       };
     }
 
@@ -1116,14 +1768,219 @@
   // ======================================================================
   var groupsState = { q: '', nestedOnly: false, page: 1, groups: [], people: [] };
 
+  function policyEditor(group, name, refresh) {
+    var canPolicy = global.Store.canManageAccountPolicy && global.Store.canManageAccountPolicy();
+    var policyEnabled = isAccountPolicyGroup(group);
+    var polCred = global.Api.attr(group, 'credential_type_minimum') || '';
+    var polAuth = global.Api.attr(group, 'authsession_expiry') || '';
+    var polPriv = global.Api.attr(group, 'privilege_expiry') || '';
+    var polPwLen = global.Api.attr(group, 'auth_password_minimum_length') || '';
+    var polSearch = global.Api.attr(group, 'limit_search_max_results') || '';
+    var polFilter = global.Api.attr(group, 'limit_search_max_filter_test') || '';
+    var polFallback = global.Api.attr(group, 'allow_primary_cred_fallback') || '';
+    var polWebauthn = global.Api.attr(group, 'webauthn_attestation_ca_list') || '';
+    var credOpts = ['', 'any', 'mfa', 'passkey', 'attested_passkey'].map(function (v) {
+      return '<option value="' + v + '"' + (polCred === v ? ' selected' : '') + '>' + esc(v || '(server default)') + '</option>';
+    }).join('');
+    var fbOpts = ['', 'true', 'false'].map(function (v) {
+      return '<option value="' + v + '"' + (polFallback === v ? ' selected' : '') + '>' + esc(v || '(server default)') + '</option>';
+    }).join('');
+    var grpPolicyBody = '<p class="help">' + esc(t('group.policy.help')) + '</p>' +
+      '<div class="kv"><span class="kv-k">' + esc(t('group.policy.status')) + '</span><span class="kv-v">' +
+      global.Ui.badge(policyEnabled ? t('common.enabled') : t('common.disabled'), policyEnabled ? 'ok' : 'muted') + '</span></div>';
+    if (!policyEnabled) {
+      grpPolicyBody += canPolicy
+        ? '<div class="btn-row"><button type="button" class="btn btn-primary btn-sm" data-grp-policy-enable>' + esc(t('group.policy.enable')) + '</button></div>'
+        : '';
+    } else if (canPolicy) {
+      grpPolicyBody += '<form data-grp-policy-form novalidate>' +
+        global.Ui.fieldHtml({ name: 'credMin', label: t('group.policy.credMin'), input: '<select class="input" id="f-credMin" name="credMin">' + credOpts + '</select>' }) +
+        global.Ui.fieldHtml({ name: 'authExpiry', label: t('group.policy.authExpiry'), type: 'number', value: polAuth, placeholder: '86400' }) +
+        global.Ui.fieldHtml({ name: 'privExpiry', label: t('group.policy.privExpiry'), type: 'number', value: polPriv, placeholder: '600' }) +
+        global.Ui.fieldHtml({ name: 'pwMinLen', label: t('group.policy.pwMinLen'), type: 'number', value: polPwLen, placeholder: '12' }) +
+        global.Ui.fieldHtml({ name: 'primaryFallback', label: t('group.policy.primaryFallback'), input: '<select class="input" id="f-primaryFallback" name="primaryFallback">' + fbOpts + '</select>' }) +
+        global.Ui.fieldHtml({ name: 'searchMax', label: t('group.policy.searchMax'), type: 'number', value: polSearch, placeholder: '1024' }) +
+        global.Ui.fieldHtml({ name: 'filterMax', label: t('group.policy.filterMax'), type: 'number', value: polFilter, placeholder: '1536' }) +
+        global.Ui.fieldHtml({ name: 'webauthnCa', label: t('group.policy.webauthnCa'), input: '<textarea class="input" id="f-webauthnCa" name="webauthnCa" rows="2" placeholder="{}">' + esc(polWebauthn) + '</textarea>' }) +
+        '<div class="btn-row"><button type="button" class="btn btn-primary btn-sm" data-grp-policy-save>' + esc(t('common.save')) + '</button></div>' +
+        '</form>';
+    } else {
+      grpPolicyBody +=
+        '<div class="kv"><span class="kv-k">' + esc(t('group.policy.credMin')) + '</span><span class="kv-v"><code>' + esc(polCred || '—') + '</code></span></div>' +
+        '<div class="kv"><span class="kv-k">' + esc(t('group.policy.authExpiry')) + '</span><span class="kv-v"><code>' + esc(polAuth || '—') + '</code></span></div>' +
+        '<div class="kv"><span class="kv-k">' + esc(t('group.policy.privExpiry')) + '</span><span class="kv-v"><code>' + esc(polPriv || '—') + '</code></span></div>' +
+        '<div class="kv"><span class="kv-k">' + esc(t('group.policy.pwMinLen')) + '</span><span class="kv-v"><code>' + esc(polPwLen || '—') + '</code></span></div>';
+    }
+    var grpPolicyCard = (policyEnabled || canPolicy) ? card(t('group.policy.title'), grpPolicyBody) : '';
+
+    function bind(root) {
+      root.querySelectorAll('[data-grp-policy-form] input[type=number]').forEach(function (input) { input.min = '0'; });
+      var grpPolEnableBtn = root.querySelector('[data-grp-policy-enable]');
+      if (grpPolEnableBtn) grpPolEnableBtn.addEventListener('click', async function () {
+        grpPolEnableBtn.disabled = true;
+        try {
+          await global.Api.enableGroupAccountPolicy(name);
+          global.Ui.toast(t('group.policy.enabled'), 'success');
+          refresh();
+        } catch (err) {
+          grpPolEnableBtn.disabled = false;
+          global.Ui.handleError(err, 'groups');
+        }
+      });
+
+      var grpPolBtn = root.querySelector('[data-grp-policy-save]');
+      if (grpPolBtn) grpPolBtn.addEventListener('click', async function () {
+        var pf = root.querySelector('[data-grp-policy-form]');
+        // Exact Kanidm attribute names (verified in libs/client/src/group.rs).
+        // Empty value purges/resets the attribute via DELETE /v1/group/{id}/_attr/{attr}.
+        var pairs = [
+          ['credential_type_minimum', pf.querySelector('[name=credMin]').value.trim(), polCred, false],
+          ['authsession_expiry', pf.querySelector('[name=authExpiry]').value.trim(), polAuth, true],
+          ['privilege_expiry', pf.querySelector('[name=privExpiry]').value.trim(), polPriv, true],
+          ['auth_password_minimum_length', pf.querySelector('[name=pwMinLen]').value.trim(), polPwLen, true],
+          ['allow_primary_cred_fallback', pf.querySelector('[name=primaryFallback]').value.trim(), polFallback, true],
+          ['limit_search_max_results', pf.querySelector('[name=searchMax]').value.trim(), polSearch, true],
+          ['limit_search_max_filter_test', pf.querySelector('[name=filterMax]').value.trim(), polFilter, true],
+          ['webauthn_attestation_ca_list', pf.querySelector('[name=webauthnCa]').value.trim(), polWebauthn, true]
+        ];
+        if (!pf.reportValidity()) return;
+        var ca = pf.elements.webauthnCa;
+        if (ca.value.trim() && ca.value.trim() !== polWebauthn) {
+          try { JSON.parse(ca.value); } catch (_) { global.Ui.toast('Invalid WebAuthn JSON', 'error'); ca.focus(); return; }
+        }
+        var changed = pairs.filter(function (p) { return p[1] !== p[2]; });
+        if (!changed.length) return;
+        if (changed.some(function (p) { return !p[1] && !p[3]; })) {
+          global.Ui.toast('Choose a minimum credential type.', 'error'); return;
+        }
+        var details = changed.map(function (p) {
+          return p[0] + ' (' + (p[2] || 'default') + ' → ' + (p[1] || 'default') + ')';
+        });
+        global.Ui.confirmDialog('Update policy for ' + name + '? ' + details.join(', '), async function () {
+        grpPolBtn.disabled = true;
+        try {
+          for (var pi = 0; pi < pairs.length; pi++) {
+            var attr = pairs[pi][0], nv = pairs[pi][1], ov = pairs[pi][2], canPurge = pairs[pi][3];
+            if (nv === ov) continue;
+            if (nv) {
+              await global.Api.putGroupAttr(name, attr, [nv]);
+            } else if (canPurge) {
+              await global.Api.purgeGroupAttr(name, attr);
+            }
+          }
+          global.Ui.toast(t('common.saved'), 'success');
+          refresh();
+        } catch (err) {
+          global.Ui.handleError(err, 'groups');
+          global.Ui.toast('Some changes may have been saved. Reload to verify.', 'error');
+        } finally { grpPolBtn.disabled = false; }
+        });
+      });
+
+    }
+    return { markup: grpPolicyCard, bind: bind };
+  }
+
+  var policyKeys = {
+    credential_type_minimum: 'credMin', authsession_expiry: 'authExpiry',
+    privilege_expiry: 'privExpiry', auth_password_minimum_length: 'pwMinLen',
+    allow_primary_cred_fallback: 'primaryFallback', limit_search_max_results: 'searchMax',
+    limit_search_max_filter_test: 'filterMax', webauthn_attestation_ca_list: 'webauthnCa'
+  };
+
+  Pages.policies = async function (root, selected) {
+    var epoch = routeEpoch(), api = global.Api, ui = global.Ui;
+    var writable = global.Store.canManageAccountPolicy();
+    function nameOf(g) { return api.attr(g, 'name'); }
+    function link(name) { return '#/policies/' + encodeURIComponent(name); }
+    function options(groups) {
+      return '<option value="">Select a group…</option>' + groups.map(function (g) {
+        return '<option value="' + esc(nameOf(g)) + '">' + esc(nameOf(g)) + '</option>';
+      }).join('');
+    }
+    function refresh() { if (!isStale(epoch)) Pages.policies(root, selected); }
+    root.innerHTML = ui.spinner();
+    try {
+      var groups = (await api.listGroups() || []).filter(nameOf).sort(function (a,b) {
+        return nameOf(a).localeCompare(nameOf(b));
+      });
+      if (isStale(epoch)) return;
+      var active = groups.filter(isAccountPolicyGroup);
+      var group = selected ? await api.getGroup(selected) : null;
+      if (isStale(epoch)) return;
+      var list = active.map(function (g) {
+        var name = nameOf(g);
+        return '<div class="kv"><a class="link" href="' + esc(link(name)) + '">' + esc(name) +
+          '</a>' + ui.badge(api.attr(g, 'credential_type_minimum') || 'Default', 'info') + '</div>';
+      }).join('');
+      var chooser = writable ? '<label class="label" for="policy-group">Configure a group</label>' +
+        '<select class="input" id="policy-group">' + options(groups) + '</select>' : '';
+      var editor = group && policyEditor(group, selected, refresh);
+      var assign = writable && isAccountPolicyGroup(group) ? card('Assign to group',
+        '<p class="help">Copy saved settings from ' + esc(selected) + '. Unspecified settings stay unchanged. Future edits are independent.</p>' +
+        '<select class="input" aria-label="Destination group" data-policy-target>' +
+        options(groups.filter(function (g) { return nameOf(g) !== selected; })) + '</select>' +
+        '<div class="btn-row"><button class="btn btn-primary" data-policy-assign>Review assignment</button></div>') : '';
+      root.innerHTML = '<h1 class="page-title">' + esc(t('nav.policies')) + '</h1><div class="grid-2"><div>' +
+        card('Policy groups (' + active.length + ')', chooser + (list || '<p>No active policies.</p>')) +
+        assign + '</div><div>' + (group ? '<h2>' + esc(selected) + '</h2>' + editor.markup :
+          card('Account policy', '<p>Select a policy to view its settings' +
+          (writable ? ' or choose a group to enable a new policy' : '') + '.</p>')) + '</div></div>';
+      if (editor) editor.bind(root);
+      var picker = root.querySelector('#policy-group');
+      if (picker) {
+        picker.value = selected || '';
+        picker.onchange = function () { global.location.hash = link(picker.value); };
+      }
+      var review = root.querySelector('[data-policy-assign]');
+      if (!review) return;
+      review.onclick = async function () {
+        var target = root.querySelector('[data-policy-target]').value;
+        if (!target || target === selected) return ui.toast('Select a destination group.', 'error');
+        review.disabled = true;
+        try {
+          var dest = await api.getGroup(target);
+          if (isStale(epoch) || !review.isConnected) return;
+          var changes = Object.keys(policyKeys).filter(function (key) {
+            return api.attr(group, key) && api.attr(group, key) !== api.attr(dest, key);
+          });
+          if (!changes.length) return ui.toast('No saved settings to apply.', 'info');
+          var summary = changes.map(function (key) {
+            return t('group.policy.' + policyKeys[key]) + ' (' + (api.attr(dest,key) || 'default') + ' → ' + api.attr(group,key) + ')';
+          });
+          if (!isAccountPolicyGroup(dest)) summary.unshift('Enable account policy');
+          ui.confirmDialog(selected + ' → ' + target + '. ' + summary.join(', '), async function () {
+            review.disabled = true;
+            try {
+              if (!isAccountPolicyGroup(dest)) await api.enableGroupAccountPolicy(target);
+              for (var key of changes) await api.putGroupAttr(target, key, [api.attr(group,key)]);
+              var saved = await api.getGroup(target);
+              if (!isAccountPolicyGroup(saved) || changes.some(function (k) { return api.attr(saved,k) !== api.attr(group,k); })) {
+                throw new Error('Could not verify the saved policy.');
+              }
+              ui.toast(t('common.saved'), 'success');
+              if (!isStale(epoch)) global.location.hash = link(target);
+            } catch (err) {
+              ui.handleError(err, 'groups');
+              ui.toast('Check ' + target + ' for partial changes before retrying.', 'error');
+            } finally { review.disabled = false; }
+          }, { title: 'Assign policy', confirmLabel: 'Apply to ' + target });
+        } catch (err) { ui.handleError(err, 'groups'); }
+        finally { review.disabled = false; }
+      };
+    } catch (err) { if (!isStale(epoch)) loadError(root, err, 'groups'); }
+  };
+
   Pages.groups = async function (root) {
+    var epoch = routeEpoch();
     groupsState.page = 1;
     root.innerHTML = '<h1 class="page-title">' + esc(t('groups.title')) + '</h1>' + global.Ui.spinner();
     try {
       groupsState.groups = await global.Api.listGroups() || [];
+      if (isStale(epoch)) return;
       renderGroups(root);
     } catch (err) {
-      loadError(root, err, 'groups');
+      if (!isStale(epoch)) loadError(root, err, 'groups');
     }
   };
 
@@ -1208,6 +2065,13 @@
       groupsState.q = search.value;
       groupsState.page = 1;
       renderGroups(root);
+      // Restore focus/caret — the re-render destroys the focused input.
+      var again = root.querySelector('[data-groups-search]');
+      if (again) {
+        again.focus();
+        var len = String(groupsState.q).length;
+        try { again.setSelectionRange(len, len); } catch (e) { /* non-selection inputs */ }
+      }
     }, 200));
     var nested = root.querySelector('[data-groups-nested]');
     if (nested) nested.addEventListener('change', function () {
@@ -1268,12 +2132,16 @@
   // effective changes are applied, batched to ONE request per group and
   // action (POST/DELETE _attr/member accept value arrays).
   function membershipImportPlan(rows, groups, people) {
-    var groupSet = {};
+    // Null-prototype maps: group/member names come from CSV fields and
+    // server entries — plain {} objects would inherit "__proto__" and
+    // "constructor" reads (a row named "constructor" would pass the
+    // unknown-member check and emit a doomed API call).
+    var groupSet = Object.create(null);
     for (var i = 0; i < groups.length; i++) {
       var gn = global.Api.attr(groups[i], 'name') || '';
       if (gn) groupSet[gn] = groups[i];
     }
-    var peopleSet = {};
+    var peopleSet = Object.create(null);
     for (i = 0; i < people.length; i++) {
       var pn = global.Api.attr(people[i], 'name') || '';
       if (pn) peopleSet[pn] = true;
@@ -1476,6 +2344,7 @@
   // Group detail
   // ======================================================================
   Pages.groupDetail = async function (root, name) {
+    var epoch = routeEpoch();
     root.setAttribute('data-page', 'group');
     root.innerHTML = '<p><a class="link" href="#/groups">← ' + esc(t('common.back')) + '</a></p>' + global.Ui.spinner();
     try {
@@ -1484,9 +2353,10 @@
         global.Api.listPeople().catch(function () { return []; }),
         global.Api.listGroups()
       ]);
+      if (isStale(epoch)) return;
       renderGroupDetail(root, results[0], results[1] || [], results[2] || []);
     } catch (err) {
-      loadError(root, err, 'groups');
+      if (!isStale(epoch)) loadError(root, err, 'groups');
     }
   };
 
@@ -1576,9 +2446,41 @@
           '<button class="btn btn-sm" data-add-member>' + esc(t('common.create')) + '</button></div>'
         : ''));
 
+    var grpGid = global.Api.attr(group, 'gidnumber') || '';
+    var grpPosix = global.Api.attrs(group, 'class').indexOf('posixgroup') >= 0 || !!grpGid;
+    var canUnixGrp = global.Store.canManageUnix && global.Store.canManageUnix();
+    var grpUnixCard = card(t('user.unix.title'), html`
+      <div class="kv"><span class="kv-k">POSIX</span><span class="kv-v">${global.Ui.badge(grpPosix ? t('common.enabled') : t('common.disabled'), grpPosix ? 'ok' : 'muted')}</span></div>
+      <div class="kv"><span class="kv-k">GID</span><span class="kv-v"><code>${esc(grpGid || '—')}</code></span></div>
+      ${canUnixGrp ? '<div class="btn-row"><button type="button" class="btn btn-sm" data-grp-unix>' + esc(t('user.unix.enable')) + '</button></div>' : ''}`);
+
+    var policy = policyEditor(group, name, function () { Pages.groupDetail(root, name); });
     root.innerHTML = '<p><a class="link" href="#/groups">← ' + esc(t('common.back')) + '</a></p>' +
       title + '<div class="grid-2">' + infoCard + card(t('group.detail.nested'), '<div class="chip-row">' + nestedChips + '</div>') + '</div>' +
-      membersCard;
+      membersCard + '<div class="grid-2">' + grpUnixCard + policy.markup + '</div>';
+
+    policy.bind(root);
+    var grpUnixBtn = root.querySelector('[data-grp-unix]');
+    if (grpUnixBtn) grpUnixBtn.addEventListener('click', function () {
+      var body = '<form novalidate>' + global.Ui.fieldHtml({ name: 'gidnumber', label: t('user.unix.gid'), type: 'number', value: grpGid }) + '</form>';
+      var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+        '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.save')) + '</button>';
+      global.Ui.openModal({
+        title: t('user.unix.title'), body: body, footer: foot,
+        onMount: function (el, close) {
+          el.querySelector('[data-cancel]').addEventListener('click', close);
+          el.querySelector('[data-submit]').addEventListener('click', async function () {
+            var gid = el.querySelector('[name=gidnumber]').value.trim();
+            try {
+              await global.Api.extendGroupUnix(name, { gidnumber: gid || undefined });
+              close();
+              global.Ui.toast(t('common.saved'), 'success');
+              Pages.groupDetail(root, name);
+            } catch (err) { global.Ui.handleError(err, 'groups'); }
+          });
+        }
+      });
+    });
 
     var editBtn = root.querySelector('[data-edit-group]');
     if (editBtn) editBtn.addEventListener('click', function () { groupFormModal(root, group); });
@@ -1714,27 +2616,6 @@
     return card(title, body);
   }
 
-  // Basic vs public is a class (oauth2_resource_server_basic) plus the
-  // hidden secret attr. Kanidm never converts one into the other.
-  function isOauth2Basic(en) {
-    var classes = global.Api.attrs(en, 'class');
-    return classes.indexOf('oauth2_resource_server_basic') >= 0 ||
-      global.Api.attrs(en, 'oauth2_rs_basic_secret').length > 0;
-  }
-
-  // GET /v1/oauth2/{id}/_basic_secret returns the current secret as a JSON
-  // string. Shown once after create, and later via Reveal. Never accepted
-  // as an input on create — Kanidm generates it.
-  function showOauth2SecretModal(secret) {
-    var body = '<p>' + esc(t('apps.secret.warning')) + '</p>' +
-      '<p><code class="break-all">' + esc(String(secret)) + '</code></p>' +
-      '<button class="btn" data-copy-secret>' + esc(t('common.copy')) + '</button>';
-    var m = global.Ui.openModal({ title: t('apps.secret'), body: body, wide: true });
-    var b = m.el.querySelector('[data-copy-secret]');
-    if (b) b.addEventListener('click', function () { global.Ui.copyText(String(secret)); });
-    return m;
-  }
-
   function oauthClientDialog(root, existing) {
     var isEdit = !!existing;
     var body = html`
@@ -1743,7 +2624,7 @@
           '<select class="input" id="f-ctype" name="clientType">' +
           '<option value="public">' + esc(t('apps.type.public')) + '</option>' +
           '<option value="basic">' + esc(t('apps.type.basic')) + '</option>' +
-          '</select><p class="help" data-type-note>' + esc(t('apps.field.type.live.public')) + '</p></div>' : ''}
+          '</select><p class="help">' + esc(t('apps.field.type.help')) + '</p></div>' : ''}
         ${global.Ui.fieldHtml({ name: 'name', label: t('apps.field.name'), value: isEdit ? existing.name : '', required: true, readonly: isEdit, help: isEdit ? t('apps.field.name.immutable') : t('apps.field.name.help') })}
         ${global.Ui.fieldHtml({ name: 'displayname', label: t('apps.field.displayName'), value: isEdit ? existing.displayname : '', required: true })}
         ${global.Ui.fieldHtml({ name: 'originLanding', label: t('apps.field.landing'), value: isEdit ? existing.landing : '', required: true, placeholder: 'https://app.example.com/oauth2/callback', help: t('apps.field.landing.help') })}
@@ -1756,14 +2637,6 @@
       footer: foot,
       onMount: function (el, close) {
         el.querySelector('[data-cancel]').addEventListener('click', close);
-        var typeSel = el.querySelector('[name=clientType]');
-        var typeNote = el.querySelector('[data-type-note]');
-        if (typeSel && typeNote) {
-          typeSel.addEventListener('change', function () {
-            typeNote.textContent = t(typeSel.value === 'basic'
-              ? 'apps.field.type.live.basic' : 'apps.field.type.live.public');
-          });
-        }
         el.querySelector('[data-submit]').addEventListener('click', async function () {
           var form = el.querySelector('[data-client-form]');
           var data = {
@@ -1785,32 +2658,9 @@
               var kind = (form.querySelector('[name=clientType]') || {}).value || 'public';
               var fn = kind === 'basic' ? 'createOauth2BasicClient' : 'createOauth2PublicClient';
               await global.Api[fn](data);
-              // Create never writes oauth2_rs_origin (verified
-              // idm_oauth2_rs_{basic,public}_create). With
-              // oauth2_strict_redirect_uri=true, SSO rejects the callback
-              // until an origin exists — same PATCH bootstrap/integration use.
-              try {
-                await global.Api.updateOauth2Client(data.name, {
-                  oauth2_rs_origin: [data.originLanding]
-                });
-              } catch (origErr) {
-                global.Ui.toast(t('apps.origin.autoFailed'), 'warning');
-              }
-              var secret = null;
-              if (kind === 'basic') {
-                try { secret = await global.Api.getOauth2BasicSecret(data.name); }
-                catch (secErr) { secret = null; }
-              }
-              close();
               global.Ui.toast(t('apps.created'), 'success');
-              // Hash so refresh / back keep the detail page (the secret
-              // card lives there, not as a tab on this form).
-              if (global.location) {
-                global.location.hash = '#/apps/' + encodeURIComponent(data.name);
-              } else {
-                Pages.appDetail(root, data.name);
-              }
-              if (secret != null && String(secret) !== '') showOauth2SecretModal(secret);
+              close();
+              Pages.appDetail(root, data.name);
             }
           } catch (err) {
             if (err && err.status === 400 && err.message) global.Ui.toast(err.message, 'error');
@@ -1822,6 +2672,7 @@
   }
 
   Pages.apps = async function (root) {
+    var epoch = routeEpoch();
     root.setAttribute('data-page', 'apps');
     if (!global.Store.canManageOauth2()) {
       root.innerHTML = '<h1 class="page-title">' + esc(t('apps.title')) + '</h1>' +
@@ -1831,6 +2682,7 @@
     root.innerHTML = '<h1 class="page-title">' + esc(t('apps.title')) + '</h1>' + global.Ui.spinner();
     try {
       var items = (await global.Api.listOauth2Clients()) || [];
+      if (isStale(epoch)) return;
       items.sort(function (a, b) {
         return (global.Api.attr(a, 'name') || '').localeCompare(global.Api.attr(b, 'name') || '');
       });
@@ -1850,7 +2702,9 @@
           var dm = global.Api.attr(en, 'displayname') || '—';
           var landing = global.Api.attr(en, 'oauth2_rs_origin_landing') || '—';
           var sm = global.Api.attrs(en, 'oauth2_rs_scope_map');
-          var isBasic = isOauth2Basic(en);
+          var classes = global.Api.attrs(en, 'class');
+          var isBasic = classes.indexOf('oauth2_resource_server_basic') >= 0 ||
+            global.Api.attrs(en, 'oauth2_rs_basic_secret').length > 0;
           body += '<tr data-name="' + esc((nm + ' ' + dm).toLowerCase()) + '">' +
             '<td><a href="#/apps/' + encodeURIComponent(nm) + '"><code>' + esc(nm) + '</code></a></td>' +
             '<td>' + esc(dm) + '</td>' +
@@ -1879,6 +2733,7 @@
   };
 
   Pages.appDetail = async function (root, name) {
+    var epoch = routeEpoch();
     root.setAttribute('data-page', 'app');
     root.innerHTML = '<h1 class="page-title">' + esc(t('apps.detail.title')) + '</h1>' + global.Ui.spinner();
     if (!global.Store.canManageOauth2()) {
@@ -1888,8 +2743,11 @@
     }
     try {
       var en = await global.Api.getOauth2Client(name);
+      if (isStale(epoch)) return;
       var canManage = true; // page itself is role-gated
-      var isBasic = isOauth2Basic(en);
+      var classes = global.Api.attrs(en, 'class');
+      var isBasic = classes.indexOf('oauth2_resource_server_basic') >= 0 ||
+        global.Api.attrs(en, 'oauth2_rs_basic_secret').length > 0;
       var displayname = global.Api.attr(en, 'displayname') || '';
       var landing = global.Api.attr(en, 'oauth2_rs_origin_landing') || '';
       var strict = (global.Api.attr(en, 'oauth2_strict_redirect_uri') || 'false') === 'true';
@@ -1932,6 +2790,20 @@
           '<button class="btn" data-reveal-secret>' + esc(t('apps.secret.reveal')) + '</button>'
         : '<p class="muted">' + esc(t('apps.secret.public')) + '</p>';
 
+      var logoCard = card(t('apps.logo.title'),
+        '<div class="inline-form">' +
+          '<input class="input" type="file" data-app-logo-file accept="image/png,image/jpeg,image/gif,image/svg+xml,image/webp" aria-label="' + esc(t('apps.logo.title')) + '"/>' +
+          '<button type="button" class="btn btn-sm btn-primary" data-app-logo-upload>' + esc(t('apps.logo.upload')) + '</button>' +
+          '<button type="button" class="btn btn-sm btn-danger" data-app-logo-del>' + esc(t('apps.logo.delete')) + '</button>' +
+        '</div>');
+
+      var claimJoinCard = card(t('apps.claimJoin.title'),
+        '<div class="inline-form">' +
+          '<input class="input" type="text" data-cjoin-claim placeholder="claim name (e.g. department)" aria-label="Claim name"/>' +
+          '<select class="input" data-cjoin-mode aria-label="Join strategy"><option value="array">array</option><option value="csv">csv</option><option value="ssv">ssv</option></select>' +
+          '<button type="button" class="btn btn-sm btn-primary" data-cjoin-save>' + esc(t('apps.claimJoin.set')) + '</button>' +
+        '</div>');
+
       root.innerHTML = '<h1 class="page-title">' + esc(t('apps.detail.title')) + ': <code>' + esc(name) + '</code></h1>' +
         head +
         card(null, info) +
@@ -1939,16 +2811,49 @@
         mapSectionHtml(t('apps.scopeMaps'), t('apps.scopeMaps.help'), scopeRows, 'scope', canManage) +
         mapSectionHtml(t('apps.supScopeMaps'), t('apps.supScopeMaps.help'), supRows, 'sup', canManage) +
         mapSectionHtml(t('apps.claimMaps'), t('apps.claimMaps.help'), claimRows, 'claim', canManage) +
+        '<div class="grid-2">' + claimJoinCard + logoCard + '</div>' +
         card(t('apps.secret'), secretBody);
+
+      root.querySelector('[data-cjoin-save]').addEventListener('click', async function () {
+        var cl = root.querySelector('[data-cjoin-claim]').value.trim();
+        var mode = root.querySelector('[data-cjoin-mode]').value;
+        if (!cl) { global.Ui.toast(t('apps.claim.required'), 'error'); return; }
+        try {
+          await global.Api.setOauth2ClaimMapJoin(name, cl, mode);
+          global.Ui.toast(t('common.saved'), 'success');
+          Pages.appDetail(root, name);
+        } catch (err) { global.Ui.handleError(err, 'oauth2'); }
+      });
+      root.querySelector('[data-app-logo-upload]').addEventListener('click', async function () {
+        var inp = root.querySelector('[data-app-logo-file]');
+        var file = inp && inp.files && inp.files[0];
+        if (!file) { global.Ui.toast('Choose an image file first.', 'error'); return; }
+        try {
+          await global.Api.uploadOauth2Image(name, file);
+          global.Ui.toast(t('common.saved'), 'success');
+        } catch (err) { global.Ui.handleError(err, 'oauth2'); }
+      });
+      root.querySelector('[data-app-logo-del]').addEventListener('click', function () {
+        global.Ui.confirmDialog('Remove logo for "' + name + '"?', async function () {
+          try {
+            await global.Api.deleteOauth2Image(name);
+            global.Ui.toast(t('common.deleted'), 'success');
+          } catch (err) { global.Ui.handleError(err, 'oauth2'); }
+        }, { danger: true, confirmLabel: t('common.delete') });
+      });
 
       root.querySelector('[data-edit-client]').addEventListener('click', function () {
         oauthClientDialog(root, { name: name, displayname: displayname, landing: landing });
       });
       root.querySelector('[data-del-client]').addEventListener('click', function () {
         global.Ui.confirmDialog(t('apps.delete.confirm', { name: name }), async function () {
-          await global.Api.deleteOauth2Client(name);
-          global.Ui.toast(t('apps.deleted'), 'success');
-          global.location.hash = '#/apps';
+          try {
+            await global.Api.deleteOauth2Client(name);
+            global.Ui.toast(t('apps.deleted'), 'success');
+            global.location.hash = '#/apps';
+          } catch (err) {
+            global.Ui.handleError(err, 'oauth2');
+          }
         }, { danger: true, confirmLabel: t('common.delete') });
       });
       root.querySelector('[data-strict]').addEventListener('change', async function (ev) {
@@ -1964,9 +2869,8 @@
       });
 
       async function saveOrigins(list) {
-        var attrs = {};
-        if (list.length) attrs.oauth2_rs_origin = list;
-        await global.Api.updateOauth2Client(name, attrs);
+        // Empty array purges the attribute so the last redirect URI can be deleted.
+        await global.Api.updateOauth2Client(name, { oauth2_rs_origin: list });
         Pages.appDetail(root, name);
       }
       var addO = root.querySelector('[data-origin-add]');
@@ -1991,7 +2895,13 @@
       if (rev) rev.addEventListener('click', async function () {
         rev.disabled = true;
         try {
-          showOauth2SecretModal(await global.Api.getOauth2BasicSecret(name));
+          var secret = await global.Api.getOauth2BasicSecret(name);
+          var body = '<p>' + esc(t('apps.secret.warning')) + '</p>' +
+            '<p><code class="break-all">' + esc(String(secret)) + '</code></p>' +
+            '<button class="btn" data-copy-secret>' + esc(t('common.copy')) + '</button>';
+          var m = global.Ui.openModal({ title: t('apps.secret'), body: body, wide: true });
+          var b = m.el.querySelector('[data-copy-secret]');
+          if (b) b.addEventListener('click', function () { global.Ui.copyText(String(secret)); });
         } catch (err) {
           global.Ui.handleError(err, 'oauth2');
         } finally { rev.disabled = false; }
@@ -2003,11 +2913,15 @@
         var row = maps[section][idx];
         if (!row || !row.known) return;
         global.Ui.confirmDialog(t('apps.map.remove.confirm', { group: section === 'claim' ? row.claim + ' / ' + row.group : row.group }), async function () {
-          if (section === 'scope') await global.Api.deleteOauth2ScopeMap(name, row.group);
-          else if (section === 'sup') await global.Api.deleteOauth2SupScopeMap(name, row.group);
-          else await global.Api.deleteOauth2ClaimMap(name, row.claim, row.group);
-          global.Ui.toast(t('common.deleted'), 'success');
-          Pages.appDetail(root, name);
+          try {
+            if (section === 'scope') await global.Api.deleteOauth2ScopeMap(name, row.group);
+            else if (section === 'sup') await global.Api.deleteOauth2SupScopeMap(name, row.group);
+            else await global.Api.deleteOauth2ClaimMap(name, row.claim, row.group);
+            global.Ui.toast(t('common.deleted'), 'success');
+            Pages.appDetail(root, name);
+          } catch (err) {
+            global.Ui.handleError(err, 'oauth2');
+          }
         }, { danger: true, confirmLabel: t('common.delete') });
       }
       function mapDialog(section, idx) {
@@ -2055,7 +2969,10 @@
           }
         });
       }
-      root.addEventListener('click', function (ev) {
+      if (root._shenasaAppMapClick) {
+        root.removeEventListener('click', root._shenasaAppMapClick);
+      }
+      root._shenasaAppMapClick = function (ev) {
         var tEl = ev.target && ev.target.closest ? ev.target.closest('[data-map-add],[data-map-del],[data-map-edit]') : null;
         if (!tEl) return;
         var spec = (tEl.getAttribute('data-map-add') || tEl.getAttribute('data-map-del') || tEl.getAttribute('data-map-edit')).split(':');
@@ -2063,9 +2980,10 @@
         if (tEl.hasAttribute('data-map-add')) mapDialog(section, null);
         else if (tEl.hasAttribute('data-map-edit')) mapDialog(section, idx);
         else if (tEl.hasAttribute('data-map-del') && !tEl.disabled) mapRemove(section, idx);
-      });
+      };
+      root.addEventListener('click', root._shenasaAppMapClick);
     } catch (err) {
-      global.Ui.handleError(err, 'oauth2');
+      if (!isStale(epoch)) global.Ui.handleError(err, 'oauth2');
     }
   };
 
@@ -2111,6 +3029,7 @@
   }
 
   Pages.serviceAccounts = async function (root) {
+    var epoch = routeEpoch();
     root.setAttribute('data-page', 'svcaccounts');
     if (!global.Store.canManageServiceAccounts()) {
       root.innerHTML = '<h1 class="page-title">' + esc(t('svc.title')) + '</h1>' +
@@ -2120,6 +3039,7 @@
     root.innerHTML = '<h1 class="page-title">' + esc(t('svc.title')) + '</h1>' + global.Ui.spinner();
     try {
       var items = (await global.Api.listServiceAccounts()) || [];
+      if (isStale(epoch)) return;
       items.sort(function (a, b) {
         return (global.Api.attr(a, 'name') || '').localeCompare(global.Api.attr(b, 'name') || '');
       });
@@ -2148,6 +3068,7 @@
   };
 
   Pages.serviceAccountDetail = async function (root, name) {
+    var epoch = routeEpoch();
     root.setAttribute('data-page', 'svcaccount');
     root.innerHTML = '<h1 class="page-title">' + esc(t('svc.detail.title')) + '</h1>' + global.Ui.spinner();
     if (!global.Store.canManageServiceAccounts()) {
@@ -2157,19 +3078,103 @@
     }
     try {
       var en = await global.Api.getServiceAccount(name);
-      var tokens = (await global.Api.listApiTokens(name)) || [];
+      if (isStale(epoch)) return;
+      var aux = await Promise.all([
+        global.Api.listApiTokens(name).catch(function () { return []; }),
+        global.Api.getServiceAccountCredentialStatus ? global.Api.getServiceAccountCredentialStatus(name).catch(function () { return null; }) : Promise.resolve(null),
+        global.Api.listGroups().catch(function () { return []; }),
+        global.Api.listUserAuthTokens ? global.Api.listUserAuthTokens(name).catch(function () { return null; }) : Promise.resolve(null)
+      ]);
+      if (isStale(epoch)) return;
+      var tokens = aux[0] || [];
+      var credStatus = aux[1];
+      var allGroups = aux[2] || [];
+      var svcUats = aux[3];
+
       var displayname = global.Api.attr(en, 'displayname') || '';
       var managedBy = global.Api.attr(en, 'entry_managed_by') || '';
       var uuid = global.Api.attr(en, 'uuid') || '';
+      var mails = global.Api.attrs(en, 'mail');
+      var validFrom = global.Api.attr(en, 'account_valid_from') || '';
+      var expire = global.Api.attr(en, 'account_expire') || '';
+      var statusKey = global.Api.accountStatus(en);
+      var memberof = global.Api.attrs(en, 'memberof');
+      var memberships = memberof.map(function (m) { return global.Store.stripDomain(m); });
+      var sshKeys = global.Api.attrs(en, 'ssh_publickey');
+      var gidVal = global.Api.attr(en, 'gidnumber') || '';
+      var shellVal = global.Api.attr(en, 'loginshell') || '';
+      var isPosix = global.Api.attrs(en, 'class').indexOf('posixaccount') >= 0 || !!gidVal;
+      var canGroups = global.Store.canManageGroups() || global.Store.canEditGroupMembers();
 
       var head = '<div class="toolbar">' +
-        '<button class="btn btn-danger" data-del-svc>' + esc(t('common.delete')) + '</button></div>';
+        '<button type="button" class="btn" data-edit-svc>' + esc(t('common.edit')) + '</button>' +
+        '<button type="button" class="btn btn-danger" data-del-svc>' + esc(t('common.delete')) + '</button></div>';
       var info = '<dl class="detail-list">' +
-        '<dt>' + esc(t('svc.field.name')) + '</dt><dd><code>' + esc(name) + '</code></dd>' +
+        '<dt>' + esc(t('svc.field.name')) + '</dt><dd><code>' + esc(name) + '</code> ' + global.Ui.statusBadge(statusKey) + '</dd>' +
         '<dt>' + esc(t('svc.field.displayName')) + '</dt><dd>' + esc(displayname || '—') + '</dd>' +
         '<dt>' + esc(t('svc.field.managedBy')) + '</dt><dd><code>' + esc(managedBy || '—') + '</code></dd>' +
+        '<dt>' + esc(t('users.col.mail')) + '</dt><dd>' + esc(mails.length ? mails.join(', ') : '—') + '</dd>' +
         '<dt>' + esc(t('svc.field.uuid')) + '</dt><dd><code class="muted">' + esc(uuid || '—') + '</code></dd>' +
         '</dl>';
+
+      var validityCard = card(t('svc.validity.title'), html`
+        <div class="kv"><span class="kv-k">${esc(t('users.col.status'))}</span><span class="kv-v">${global.Ui.statusBadge(statusKey)}</span></div>
+        <div class="kv"><span class="kv-k">${esc(t('users.col.validFrom'))}</span><span class="kv-v">${esc(global.Ui.formatDate(validFrom))}</span></div>
+        <div class="kv"><span class="kv-k">${esc(t('users.col.expires'))}</span><span class="kv-v">${esc(global.Ui.formatDate(expire))}</span></div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" data-svc-validity>${esc(t('svc.validity.edit'))}</button>
+          <button type="button" class="btn btn-sm btn-danger" data-svc-lock>${esc(t('user.policy.lock'))}</button>
+          ${expire ? '<button type="button" class="btn btn-sm" data-svc-unlock>' + esc(t('user.policy.unlock')) + '</button>' : ''}
+        </div>`);
+
+      var credHtml = (credStatus && Array.isArray(credStatus.creds) && credStatus.creds.length)
+        ? credDetailRows(credStatus.creds)
+        : '<p class="muted">' + esc(t('user.creds.none')) + '</p>';
+      var credCard = card(t('svc.cred.title'),
+        '<p class="help">' + esc(t('svc.cred.help')) + '</p>' + credHtml +
+        '<div class="btn-row"><button type="button" class="btn btn-sm" data-svc-gen-pw>' + esc(t('svc.cred.generate')) + '</button></div>');
+
+      var svcChips = memberships.length
+        ? memberships.map(function (g) {
+            return global.Ui.chip('<a class="link" href="#/groups/' + encodeURIComponent(g) + '">' + esc(g) + '</a>', {
+              value: g, removable: canGroups
+            });
+          }).join(' ')
+        : '<span class="muted">' + esc(t('common.none')) + '</span>';
+      var addableSvcGroups = allGroups.map(function (g) { return global.Api.attr(g, 'name') || ''; })
+        .filter(function (g) { return g && memberships.indexOf(g) < 0; }).sort();
+      var svcGroupsCard = card(t('svc.groups.title'),
+        '<div class="chip-row" data-svc-group-chips>' + svcChips + '</div>' +
+        (canGroups && addableSvcGroups.length
+          ? '<div class="inline-form"><select class="input" data-svc-add-group-sel aria-label="' + esc(t('user.detail.addGroup')) + '">' +
+            addableSvcGroups.map(function (g) { return '<option value="' + esc(g) + '">' + esc(g) + '</option>'; }).join('') +
+            '</select><button type="button" class="btn btn-sm" data-svc-add-group>' + esc(t('common.create')) + '</button></div>'
+          : ''));
+
+      var svcSshHtml = sshKeys.length
+        ? '<ul class="token-list">' + sshKeys.map(function (entry) {
+            var s = String(entry || '');
+            var sp = s.indexOf(':');
+            var tag = sp > 0 ? s.slice(0, sp).trim() : '';
+            var keyPreview = sp > 0 ? s.slice(sp + 1).trim() : s;
+            return '<li><code>' + esc(tag || 'key') + '</code> <span class="muted break-all">' +
+              esc(keyPreview.slice(0, 72) + (keyPreview.length > 72 ? '…' : '')) + '</span> ' +
+              (tag ? '<button type="button" class="btn btn-sm btn-danger" data-svc-ssh-del="' + esc(tag) + '">' + esc(t('common.delete')) + '</button>' : '') +
+              '</li>';
+          }).join('') + '</ul>'
+        : '<p class="muted">' + esc(t('user.ssh.empty')) + '</p>';
+      var svcSshCard = card(t('user.ssh.title'), svcSshHtml +
+        '<p><button type="button" class="btn btn-sm" data-svc-ssh-add>' + esc(t('user.ssh.add')) + '</button></p>');
+
+      var svcUnixCard = card(t('user.unix.title'), html`
+        <div class="kv"><span class="kv-k">POSIX</span><span class="kv-v">${global.Ui.badge(isPosix ? t('common.enabled') : t('common.disabled'), isPosix ? 'ok' : 'muted')}</span></div>
+        <div class="kv"><span class="kv-k">GID</span><span class="kv-v"><code>${esc(gidVal || '—')}</code></span></div>
+        <div class="kv"><span class="kv-k">Shell</span><span class="kv-v"><code>${esc(shellVal || '—')}</code></span></div>
+        <div class="btn-row"><button type="button" class="btn btn-sm" data-svc-unix>${esc(t('user.unix.enable'))}</button></div>`);
+
+      var svcSessionsCard = card(t('sessions.all'), '<div data-svc-uats></div>');
+      var svcAdvancedCard = card(t('svc.advanced.title'),
+        '<div class="btn-row"><button type="button" class="btn btn-sm btn-danger" data-svc-into-person>' + esc(t('svc.intoPerson')) + '</button></div>');
 
       var tk = '<p class="muted">' + esc(t('svc.tokens.help')) + '</p>';
       if (!tokens.length) {
@@ -2191,14 +3196,239 @@
       }
       tk += '<p><button class="btn btn-primary" data-token-new>' + esc(t('svc.tokens.new')) + '</button></p>';
 
-      root.innerHTML = '<h1 class="page-title">' + esc(t('svc.detail.title')) + ': <code>' + esc(name) + '</code></h1>' +
-        head + card(null, info) + card(t('svc.tokens'), tk);
+      root.innerHTML = '<p><a class="link" href="#/svcaccounts">← ' + esc(t('common.back')) + '</a></p>' +
+        '<h1 class="page-title">' + esc(t('svc.detail.title')) + ': <code>' + esc(name) + '</code></h1>' +
+        head + '<div class="grid-2">' + card(null, info) + validityCard + '</div>' +
+        card(t('svc.tokens'), tk) +
+        '<div class="grid-2">' + credCard + svcGroupsCard + '</div>' +
+        '<div class="grid-2">' + svcSshCard + svcUnixCard + '</div>' +
+        svcSessionsCard + svcAdvancedCard;
+
+      renderUatList(root.querySelector('[data-svc-uats]'), name, svcUats || [], function () { Pages.serviceAccountDetail(root, name); });
+
+      // Edit service account (name, displayname, entry_managed_by, mail)
+      root.querySelector('[data-edit-svc]').addEventListener('click', function () {
+        var body = '<form data-svc-edit-form novalidate>' +
+          global.Ui.fieldHtml({ name: 'name', label: t('svc.field.newName'), value: name, required: true }) +
+          global.Ui.fieldHtml({ name: 'displayname', label: t('svc.field.displayName'), value: displayname, required: true }) +
+          global.Ui.fieldHtml({ name: 'entryManagedBy', label: t('svc.field.managedBy'), value: global.Store.stripDomain(managedBy) }) +
+          global.Ui.fieldHtml({ name: 'mail', label: t('svc.field.mail'), value: mails.join(', ') }) +
+          '</form>';
+        var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+          '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.save')) + '</button>';
+        global.Ui.openModal({
+          title: t('svc.edit.title'), body: body, footer: foot,
+          onMount: function (el, close) {
+            el.querySelector('[data-cancel]').addEventListener('click', close);
+            el.querySelector('[data-submit]').addEventListener('click', async function () {
+              var newName = el.querySelector('[name=name]').value.trim();
+              var newDn = el.querySelector('[name=displayname]').value.trim();
+              var newMgr = el.querySelector('[name=entryManagedBy]').value.trim();
+              var rawMail = el.querySelector('[name=mail]').value.trim();
+              var check = global.Validation.serviceAccountForm({ name: newName, displayname: newDn, entryManagedBy: newMgr }, { skipManagedByRequired: true });
+              if (!check.ok) { global.Ui.showFieldErrors(el, check.errors); return; }
+              var mailList = rawMail ? rawMail.split(/[\s,]+/).filter(Boolean) : [];
+              for (var mi = 0; mi < mailList.length; mi++) {
+                var mr = global.Validation.email(mailList[mi], true);
+                if (!mr.ok) { global.Ui.showFieldErrors(el, { mail: mr.message }); return; }
+              }
+              var patch = { displayname: newDn, mail: mailList };
+              if (newName !== name) patch.name = newName;
+              if (newMgr && newMgr !== global.Store.stripDomain(managedBy)) patch.entry_managed_by = newMgr;
+              try {
+                await global.Api.updateServiceAccount(name, patch);
+                close();
+                global.Ui.toast(t('common.saved'), 'success');
+                if (newName !== name) global.location.hash = '#/svcaccounts/' + encodeURIComponent(newName);
+                else Pages.serviceAccountDetail(root, name);
+              } catch (err) { global.Ui.handleError(err, 'svcaccounts'); }
+            });
+          }
+        });
+      });
+
+      // Validity edit + Lock / Unlock
+      root.querySelector('[data-svc-validity]').addEventListener('click', function () {
+        var body = '<form novalidate>' +
+          global.Ui.fieldHtml({ name: 'validFrom', label: t('users.field.validFrom'), type: 'date', value: validFrom ? validFrom.slice(0, 10) : '' }) +
+          global.Ui.fieldHtml({ name: 'expire', label: t('users.field.expire'), type: 'date', value: expire ? expire.slice(0, 10) : '' }) +
+          '</form>';
+        var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+          '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.save')) + '</button>';
+        global.Ui.openModal({
+          title: t('svc.validity.title'), body: body, footer: foot,
+          onMount: function (el, close) {
+            el.querySelector('[data-cancel]').addEventListener('click', close);
+            el.querySelector('[data-submit]').addEventListener('click', async function () {
+              var vf = el.querySelector('[name=validFrom]').value;
+              var ex = el.querySelector('[name=expire]').value;
+              var attrs = {
+                account_valid_from: vf ? global.Ui.toRfc3339(vf, false) : [],
+                account_expire: ex ? global.Ui.toRfc3339(ex, true) : []
+              };
+              try {
+                await global.Api.updateServiceAccount(name, attrs);
+                close();
+                global.Ui.toast(t('common.saved'), 'success');
+                Pages.serviceAccountDetail(root, name);
+              } catch (err) { global.Ui.handleError(err, 'svcaccounts'); }
+            });
+          }
+        });
+      });
+      root.querySelector('[data-svc-lock]').addEventListener('click', function () {
+        global.Ui.confirmDialog(t('user.policy.lock.confirm', { name: name }), async function () {
+          try {
+            await global.Api.updateServiceAccount(name, { account_expire: new Date().toISOString() });
+            global.Ui.toast(t('common.saved'), 'success');
+            Pages.serviceAccountDetail(root, name);
+          } catch (err) { global.Ui.handleError(err, 'svcaccounts'); }
+        }, { danger: true, confirmLabel: t('user.policy.lock') });
+      });
+      var svcUnlock = root.querySelector('[data-svc-unlock]');
+      if (svcUnlock) svcUnlock.addEventListener('click', function () {
+        global.Ui.confirmDialog(t('user.policy.unlock.confirm', { name: name }), async function () {
+          try {
+            await global.Api.updateServiceAccount(name, { account_expire: [] });
+            global.Ui.toast(t('common.saved'), 'success');
+            Pages.serviceAccountDetail(root, name);
+          } catch (err) { global.Ui.handleError(err, 'svcaccounts'); }
+        }, { confirmLabel: t('user.policy.unlock') });
+      });
+
+      // Generate / reset service account password
+      root.querySelector('[data-svc-gen-pw]').addEventListener('click', function () {
+        global.Ui.confirmDialog(t('svc.cred.generate.confirm', { name: name }), async function () {
+          try {
+            var pw = await global.Api.generateServiceAccountPassword(name);
+            var pwStr = String(pw || '');
+            var shown = pwStr
+              ? '<p><strong>' + esc(t('svc.cred.once')) + '</strong></p>' +
+                '<p><code class="break-all">' + esc(pwStr) + '</code></p>' +
+                '<button type="button" class="btn" data-copy-pw>' + esc(t('common.copy')) + '</button>' +
+                (qrSvg(pwStr) ? '<div class="qr-box">' + qrSvg(pwStr) + '</div>' : '')
+              : '<p class="error-text">' + esc(t('svc.tokens.emptyResponse')) + '</p>';
+            var m = global.Ui.openModal({ title: t('svc.cred.generatedTitle'), body: shown, wide: true, sticky: true });
+            var cb = m.el.querySelector('[data-copy-pw]');
+            if (cb) cb.addEventListener('click', function () { global.Ui.copyText(pwStr); });
+            Pages.serviceAccountDetail(root, name);
+          } catch (err) { global.Ui.handleError(err, 'svcaccounts'); }
+        }, { danger: true, confirmLabel: t('svc.cred.generate') });
+      });
+
+      // Group memberships add/remove
+      var svcGrpRem = root.querySelectorAll('[data-svc-group-chips] [data-remove]');
+      for (var sg = 0; sg < svcGrpRem.length; sg++) {
+        (function (btn) {
+          btn.addEventListener('click', async function () {
+            var g = btn.closest('.chip').getAttribute('data-value');
+            try {
+              await global.Api.removeGroupMember(g, name);
+              global.Ui.toast(t('common.saved'), 'success');
+              Pages.serviceAccountDetail(root, name);
+            } catch (err) { global.Ui.handleError(err, 'groups'); }
+          });
+        })(svcGrpRem[sg]);
+      }
+      var svcGrpAdd = root.querySelector('[data-svc-add-group]');
+      if (svcGrpAdd) svcGrpAdd.addEventListener('click', async function () {
+        var sel = root.querySelector('[data-svc-add-group-sel]');
+        if (!sel || !sel.value) return;
+        try {
+          await global.Api.addGroupMember(sel.value, name);
+          global.Ui.toast(t('common.saved'), 'success');
+          Pages.serviceAccountDetail(root, name);
+        } catch (err) { global.Ui.handleError(err, 'groups'); }
+      });
+
+      // SSH public keys add/delete
+      root.querySelector('[data-svc-ssh-add]').addEventListener('click', function () {
+        var body = '<form novalidate>' +
+          global.Ui.fieldHtml({ name: 'tag', label: t('user.ssh.tag'), required: true, placeholder: 'ci-runner' }) +
+          global.Ui.fieldHtml({ name: 'key', label: t('user.ssh.key'), required: true, placeholder: 'ssh-ed25519 AAAA...' }) +
+          '</form>';
+        var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+          '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.save')) + '</button>';
+        global.Ui.openModal({
+          title: t('user.ssh.add'), body: body, footer: foot,
+          onMount: function (el, close) {
+            el.querySelector('[data-cancel]').addEventListener('click', close);
+            el.querySelector('[data-submit]').addEventListener('click', async function () {
+              var tag = el.querySelector('[name=tag]').value.trim();
+              var pub = el.querySelector('[name=key]').value.trim();
+              if (!tag || !pub) { global.Ui.toast('Tag and public key are required.', 'error'); return; }
+              try {
+                await global.Api.addServiceAccountSshKey(name, tag, pub);
+                close();
+                global.Ui.toast(t('common.saved'), 'success');
+                Pages.serviceAccountDetail(root, name);
+              } catch (err) { global.Ui.handleError(err, 'svcaccounts'); }
+            });
+          }
+        });
+      });
+      var svcSshDel = root.querySelectorAll('[data-svc-ssh-del]');
+      for (var ssd = 0; ssd < svcSshDel.length; ssd++) {
+        (function (btn) {
+          btn.addEventListener('click', function () {
+            var tag = btn.getAttribute('data-svc-ssh-del');
+            global.Ui.confirmDialog('Delete SSH key "' + tag + '"?', async function () {
+              try {
+                await global.Api.deleteServiceAccountSshKey(name, tag);
+                global.Ui.toast(t('common.deleted'), 'success');
+                Pages.serviceAccountDetail(root, name);
+              } catch (err) { global.Ui.handleError(err, 'svcaccounts'); }
+            }, { danger: true, confirmLabel: t('common.delete') });
+          });
+        })(svcSshDel[ssd]);
+      }
+
+      // POSIX / Unix extension
+      root.querySelector('[data-svc-unix]').addEventListener('click', function () {
+        var body = '<form novalidate>' +
+          global.Ui.fieldHtml({ name: 'gidnumber', label: t('user.unix.gid'), type: 'number', value: gidVal }) +
+          global.Ui.fieldHtml({ name: 'shell', label: t('user.unix.shell'), value: shellVal, placeholder: '/bin/sh' }) +
+          '</form>';
+        var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+          '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.save')) + '</button>';
+        global.Ui.openModal({
+          title: t('user.unix.title'), body: body, footer: foot,
+          onMount: function (el, close) {
+            el.querySelector('[data-cancel]').addEventListener('click', close);
+            el.querySelector('[data-submit]').addEventListener('click', async function () {
+              var gid = el.querySelector('[name=gidnumber]').value.trim();
+              var shell = el.querySelector('[name=shell]').value.trim();
+              try {
+                await global.Api.extendServiceAccountUnix(name, { gidnumber: gid || undefined, shell: shell || undefined });
+                close();
+                global.Ui.toast(t('common.saved'), 'success');
+                Pages.serviceAccountDetail(root, name);
+              } catch (err) { global.Ui.handleError(err, 'svcaccounts'); }
+            });
+          }
+        });
+      });
+
+      // Convert into person (deprecated migration helper)
+      root.querySelector('[data-svc-into-person]').addEventListener('click', function () {
+        global.Ui.confirmDialog(t('svc.intoPerson.confirm', { name: name }), async function () {
+          try {
+            await global.Api.serviceAccountIntoPerson(name);
+            global.Ui.toast(t('svc.intoPerson.done'), 'success');
+            global.location.hash = '#/users/' + encodeURIComponent(name);
+          } catch (err) { global.Ui.handleError(err, 'svcaccounts'); }
+        }, { danger: true, confirmLabel: t('svc.intoPerson') });
+      });
 
       root.querySelector('[data-del-svc]').addEventListener('click', function () {
         global.Ui.confirmDialog(t('svc.delete.confirm', { name: name }), async function () {
-          await global.Api.deleteServiceAccount(name);
-          global.Ui.toast(t('svc.deleted'), 'success');
-          global.location.hash = '#/svcaccounts';
+          try {
+            await global.Api.deleteServiceAccount(name);
+            global.Ui.toast(t('svc.deleted'), 'success');
+            global.location.hash = '#/svcaccounts';
+          } catch (err) {
+            global.Ui.handleError(err, 'svcaccounts');
+          }
         }, { danger: true, confirmLabel: t('common.delete') });
       });
       var delTokBtns = root.querySelectorAll('[data-token-del]');
@@ -2208,9 +3438,13 @@
           var tokenId = parts[0], label = parts.slice(1).join(':');
           if (!tokenId) return;
           global.Ui.confirmDialog(t('svc.tokens.delete.confirm', { label: label }), async function () {
-            await global.Api.deleteApiToken(name, tokenId);
-            global.Ui.toast(t('common.deleted'), 'success');
-            Pages.serviceAccountDetail(root, name);
+            try {
+              await global.Api.deleteApiToken(name, tokenId);
+              global.Ui.toast(t('common.deleted'), 'success');
+              Pages.serviceAccountDetail(root, name);
+            } catch (err) {
+              global.Ui.handleError(err, 'svcaccounts');
+            }
           }, { danger: true, confirmLabel: t('common.delete') });
         });
       }
@@ -2241,7 +3475,7 @@
               var result = global.Validation.apiTokenForm(data);
               if (!result.ok) { global.Ui.showFieldErrors(el, result.errors); return; }
               var expirySecs = data.expiry
-                ? Math.floor((new Date(data.expiry + 'T23:59:59').getTime()) / 1000) : null;
+                ? Math.floor((new Date(data.expiry + 'T23:59:59Z').getTime()) / 1000) : null;
               try {
                 var fullToken = await global.Api.generateApiToken(name, {
                   label: data.label, expiry: expirySecs,
@@ -2255,7 +3489,7 @@
                     '<button class="btn" data-copy-token>' + esc(t('common.copy')) + '</button>' +
                     (qrSvg(tok) ? '<p class="muted">' + esc(t('svc.tokens.scan')) + '</p><div class="qr-box">' + qrSvg(tok) + '</div>' : '')
                   : '<p class="error-text">' + esc(t('svc.tokens.emptyResponse')) + '</p>';
-                var m = global.Ui.openModal({ title: t('svc.tokens.issued'), body: shown, wide: true, sticky: true });
+                var m = global.Ui.openModal({ title: t('svc.tokens.issuedTitle'), body: shown, wide: true, sticky: true });
                 var cb = m.el.querySelector('[data-copy-token]');
                 if (cb) cb.addEventListener('click', function () { global.Ui.copyText(tok); });
                 Pages.serviceAccountDetail(root, name);
@@ -2278,10 +3512,12 @@
   // is no purge endpoint: the server purges recycled entries on schedule.)
   // ======================================================================
   Pages.recycle = async function (root) {
+    var epoch = routeEpoch();
     root.innerHTML = '<h1 class="page-title">' + esc(t('recycle.title')) + '</h1>' + global.Ui.spinner();
     var canRevive = global.Store.canRecycleBin();
     try {
       var items = (await global.Api.listRecycled()) || [];
+      if (isStale(epoch)) return;
       var rows = [];
       for (var i = 0; i < items.length; i++) {
         var en = items[i];
@@ -2341,11 +3577,57 @@
   // or revoke other sessions, so this page shows real current-session
   // details instead of an empty table.
   // ======================================================================
+  function renderUatList(container, accountId, uats, onRefresh) {
+    if (!uats || !uats.length) {
+      container.innerHTML = '<p class="muted">' + esc(t('sessions.all.empty')) + '</p>';
+      return;
+    }
+    var h = '<div class="table-wrap"><table class="table"><thead><tr>' +
+      '<th scope="col">' + esc(t('sessions.field.sessionId')) + '</th>' +
+      '<th scope="col">' + esc(t('sessions.field.issued')) + '</th>' +
+      '<th scope="col">' + esc(t('sessions.field.expiry')) + '</th>' +
+      '<th scope="col">' + esc(t('common.actions')) + '</th></tr></thead><tbody>';
+    for (var i = 0; i < uats.length; i++) {
+      var u = uats[i] || {};
+      var tid = String(u.session_id || u.uuid || '');
+      h += '<tr><td><code>' + esc(tid || '—') + '</code></td>' +
+        '<td>' + esc(global.Ui.formatDateTime(u.issued_at)) + '</td>' +
+        '<td>' + esc(global.Ui.formatDateTime(u.expiry)) + '</td>' +
+        '<td>' + (tid ? '<button type="button" class="btn btn-sm btn-danger" data-uat-revoke="' + esc(tid) + '">' + esc(t('common.revoke')) + '</button>' : '') + '</td></tr>';
+    }
+    h += '</tbody></table></div>';
+    container.innerHTML = h;
+    var btns = container.querySelectorAll('[data-uat-revoke]');
+    for (var b = 0; b < btns.length; b++) {
+      (function (btn) {
+        btn.addEventListener('click', function () {
+          var tid = btn.getAttribute('data-uat-revoke');
+          global.Ui.confirmDialog(t('sessions.revoke.confirm', { id: tid }), async function () {
+            try {
+              await global.Api.revokeUserAuthToken(accountId, tid);
+              global.Ui.toast(t('common.deleted'), 'success');
+              if (onRefresh) onRefresh();
+            } catch (err) { global.Ui.handleError(err, 'sessions'); }
+          }, { danger: true, confirmLabel: t('common.revoke') });
+        });
+      })(btns[b]);
+    }
+  }
+
   Pages.sessions = async function (root) {
+    var epoch = routeEpoch();
     var user = global.Store.user || {};
     root.innerHTML = '<h1 class="page-title">' + esc(t('sessions.title')) + '</h1>' + global.Ui.spinner();
     try {
       var uat = (await global.Api.getSelfUat()) || {};
+      if (isStale(epoch)) return;
+      var accountName = (uat.spn ? global.Store.stripDomain(uat.spn) : '') || user.name || '';
+      var allUats = null;
+      if (accountName && global.Api.listUserAuthTokens) {
+        try { allUats = await global.Api.listUserAuthTokens(accountName); }
+        catch (e) { allUats = null; }
+        if (isStale(epoch)) return;
+      }
       var purpose = typeof uat.purpose === 'string'
         ? uat.purpose
         : (uat.purpose ? JSON.stringify(uat.purpose) : '—');
@@ -2367,10 +3649,13 @@
         <div class="kv"><span class="kv-k">${esc(t('sessions.field.purpose'))}</span><span class="kv-v">${global.Ui.badge(purpose, 'muted')}</span></div>` +
         wrow +
         (canW ? '' : '<p class="muted">' + esc(t('sessions.stepup.note')) + '</p>' +
-          '<p><button class="btn btn-primary" data-stepup>' + esc(t('session.ro.unlock')) + '</button></p>') +
-        '<p class="muted">' + esc(t('sessions.uat.note')) + '</p>';
+          '<p><button class="btn btn-primary" data-stepup>' + esc(t('session.ro.unlock')) + '</button></p>');
       root.innerHTML = '<h1 class="page-title">' + esc(t('sessions.title')) + '</h1>' +
-        card(t('sessions.current'), body);
+        card(t('sessions.current'), body) +
+        (allUats ? card(t('sessions.all'), '<div data-self-uats></div>') : '');
+      if (allUats) {
+        renderUatList(root.querySelector('[data-self-uats]'), accountName, allUats, function () { Pages.sessions(root); });
+      }
       var su = root.querySelector('[data-stepup]');
       if (su) {
         su.addEventListener('click', async function () {
@@ -2394,6 +3679,7 @@
   // Profile (self-service)
   // ======================================================================
   Pages.profile = async function (root) {
+    var epoch = routeEpoch();
     root.innerHTML = '<h1 class="page-title">' + esc(t('profile.title')) + '</h1>' + global.Ui.spinner();
     try {
       var self = null;
@@ -2403,6 +3689,7 @@
       } catch (e) {
         self = null; // fall back to token claims already in Store
       }
+      if (isStale(epoch)) return;
       var user = global.Store.user || {};
       var name = self ? (global.Api.attr(self, 'name') || user.name || '') : (user.name || '');
       var displayname = self ? (global.Api.attr(self, 'displayname') || user.display_name || '') : (user.display_name || '');
@@ -2430,9 +3717,32 @@
         '</div>');
 
       var groupsCard = card(t('profile.myGroups'), '<div class="chip-row">' + groupsChips + '</div>');
+      var applinksCard = card(t('profile.applinks'), '<div data-self-applinks>' + global.Ui.spinner() + '</div>');
 
       root.innerHTML = '<h1 class="page-title">' + esc(t('profile.title')) + '</h1>' +
-        '<div class="grid-2">' + infoCard + securityCard + '</div>' + groupsCard;
+        '<div class="grid-2">' + infoCard + securityCard + '</div>' + groupsCard + applinksCard;
+
+      var appBox = root.querySelector('[data-self-applinks]');
+      if (appBox && global.Api.getSelfApplinks) {
+        global.Api.getSelfApplinks().then(function (links) {
+          if (isStale(epoch)) return;
+          links = links || [];
+          if (!links.length) {
+            appBox.innerHTML = '<p class="muted">' + esc(t('profile.applinks.empty')) + '</p>';
+            return;
+          }
+          appBox.innerHTML = '<ul class="token-list">' + links.map(function (item) {
+            var a = item && item.Oauth2 ? item.Oauth2 : item;
+            var nm = (a && (a.display_name || a.name)) || 'App';
+            var url = (a && a.redirect_url) || '';
+            return '<li>' + (url && global.ShenaConfig.isSafeHttpUrl(url)
+              ? '<a class="link" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(nm) + ' ↗</a>'
+              : esc(nm)) + '</li>';
+          }).join('') + '</ul>';
+        }).catch(function () {
+          if (!isStale(epoch)) appBox.innerHTML = '<p class="muted">' + esc(t('profile.applinks.empty')) + '</p>';
+        });
+      }
 
       var mailBtn = root.querySelector('[data-edit-mail]');
       if (mailBtn) mailBtn.addEventListener('click', function () {
@@ -2507,6 +3817,7 @@
   // Settings
   // ======================================================================
   Pages.settings = async function (root) {
+    var epoch = routeEpoch();
     var cfg = global.SHENASA_CONFIG;
     var themeOptions = ['light', 'dark', 'auto'].map(function (v) {
       return '<option value="' + v + '"' + (cfg.theme === v ? ' selected' : '') + '>' + esc(t('settings.theme.' + v)) + '</option>';
@@ -2535,9 +3846,10 @@
         <div class="field"><label class="label" for="f-theme">${esc(t('settings.theme'))}</label>
           <select class="input" id="f-theme" name="theme">${themeOptions}</select></div>
         ${global.Ui.fieldHtml({ name: 'idleTimeoutMin', type: 'number', label: t('settings.idleTimeout'), value: String(cfg.idleTimeoutMin != null ? cfg.idleTimeoutMin : 0), help: t('settings.idleTimeout.help'),
-          input: '<input class="input" type="number" min="0" max="1440" step="1" name="idleTimeoutMin" value="' + esc(String(cfg.idleTimeoutMin != null ? cfg.idleTimeoutMin : 0)) + '" />' })}
+          input: '<input class="input" id="f-idleTimeoutMin" type="number" min="0" max="1440" step="1" name="idleTimeoutMin" value="' + esc(String(cfg.idleTimeoutMin != null ? cfg.idleTimeoutMin : 0)) + '" />' })}
         ${global.Ui.fieldHtml({ name: 'locale', label: t('settings.locale'), value: cfg.locale || '', help: t('settings.locale.help'),
-          input: '<input class="input" type="text" name="locale" maxlength="20" value="' + esc(cfg.locale || '') + '" placeholder="en" />' })}
+          input: '<input class="input" id="f-locale" type="text" name="locale" maxlength="20" value="' + esc(cfg.locale || '') + '" placeholder="en" />' })}
+        ${global.Ui.fieldHtml({ name: 'terminalWsUrl', label: t('settings.terminalWs'), value: cfg.terminalWsUrl || '', placeholder: 'wss://idm.example.com/admin/terminal/ws', help: t('settings.terminalWs.help') })}
         ${global.App && global.App.localePackError && global.App.localePackError() ? '<p class="error-text">' + esc(t('settings.locale.missing')) + ' (' + esc(global.App.localePackError().message) + ')</p>' : ''}
         <p class="muted">${esc(t('settings.note'))}</p>
       </form>`;
@@ -2567,7 +3879,8 @@
         oidcRedirectUri: form.querySelector('[name=oidcRedirectUri]').value.trim(),
         theme: form.querySelector('[name=theme]').value,
         idleTimeoutMin: form.querySelector('[name=idleTimeoutMin]').value.trim(),
-        locale: form.querySelector('[name=locale]').value.trim()
+        locale: form.querySelector('[name=locale]').value.trim(),
+        terminalWsUrl: form.querySelector('[name=terminalWsUrl]').value.trim()
       };
       if (!map.apiUrl) {
         global.Ui.toast('API URL is required.', 'error');
@@ -2578,13 +3891,22 @@
         global.Ui.toast('API URL and redirect URI must be https (http://localhost is allowed).', 'error');
         return;
       }
+      if (map.terminalWsUrl && !global.ShenaConfig.isSafeWsUrl(map.terminalWsUrl)) {
+        global.Ui.toast('Terminal bridge URL must be wss:// (ws://localhost is allowed for local development).', 'error');
+        return;
+      }
       var idleNum = parseFloat(map.idleTimeoutMin);
       if (!isFinite(idleNum) || idleNum < 0 || idleNum > 1440) {
         global.Ui.toast(t('settings.idleTimeout.invalid'), 'error');
         return;
       }
       map.idleTimeoutMin = String(Math.round(idleNum));
-      global.ShenaConfig.save(map);
+      var prevLocale = cfg.locale || '';
+      if (!global.ShenaConfig.save(map)) {
+        // Storage unavailable (Safari private mode, quota): the config works
+        // for this tab but cannot persist — never claim success.
+        global.Ui.toast(t('settings.save.failed'), 'error', 7000);
+      }
       for (var k in map) global.SHENASA_CONFIG[k] = map[k];
       // refresh derived display
       form.querySelector('[name=oauthBase]').value = global.ShenaConfig.oauthBase();
@@ -2592,7 +3914,7 @@
       if (global.App && global.App.armIdleWatch) global.App.armIdleWatch();
       global.Ui.toast(t('settings.saved'), 'success');
       // A locale change only takes effect at boot — reload so it applies.
-      if (map.locale !== (cfg.locale || '') && global.location && global.location.reload) {
+      if (map.locale !== prevLocale && global.location && global.location.reload) {
         global.location.reload();
       }
     });
@@ -2642,7 +3964,7 @@
     root.querySelector('[data-settings-reset]').addEventListener('click', function () {
       global.ShenaConfig.reset();
       global.Ui.toast(t('settings.saved'), 'success');
-      global.location.reload();
+      try { global.location.reload(); } catch (e) { /* embedders */ }
     });
 
     // ---- v1.3: Domain settings (domain_admins ONLY) -------------------------
@@ -2653,6 +3975,7 @@
     if (global.Store.canDomainAdmin && global.Store.canDomainAdmin()) {
       try {
         var dom = await global.Api.getDomain();
+        if (isStale(epoch)) return;
         var curName = global.Api.attr(dom, 'domain_display_name') || '';
         var curRecovery = String(global.Api.attr(dom, 'domain_allow_account_recovery') || '');
         var domCard = card(t('settings.domain.title'),
@@ -2661,18 +3984,43 @@
           '<label class="check"><input type="checkbox" name="allowRecovery"' + (curRecovery === 'true' ? ' checked' : '') + ' data-allow-recovery /> ' +
           esc(t('settings.domain.allowRecovery')) + '</label>' +
           '<p class="help">' + esc(t('settings.domain.allowRecovery.help')) + '</p>' +
-          '<div class="btn-row"><button class="btn btn-primary" data-domain-save>' + esc(t('common.save')) + '</button></div>' +
-          '</form>');
+          '<div class="btn-row"><button type="button" class="btn btn-primary" data-domain-save>' + esc(t('common.save')) + '</button></div>' +
+          '</form>' +
+          '<hr/><div class="field"><label class="label" for="f-dom-logo">' + esc(t('settings.domain.logo')) + '</label>' +
+          '<div class="inline-form">' +
+            '<input class="input" id="f-dom-logo" type="file" data-dom-logo-file accept="image/png,image/jpeg,image/gif,image/svg+xml,image/webp"/>' +
+            '<button type="button" class="btn btn-sm" data-dom-logo-upload>' + esc(t('apps.logo.upload')) + '</button>' +
+            '<button type="button" class="btn btn-sm btn-danger" data-dom-logo-del>' + esc(t('apps.logo.delete')) + '</button>' +
+          '</div></div>');
         root.insertAdjacentHTML('beforeend', domCard);
 
-        root.querySelector('[data-domain-save]').addEventListener('click', async function () {
+        root.querySelector('[data-dom-logo-upload]').addEventListener('click', async function () {
+          var inp = root.querySelector('[data-dom-logo-file]');
+          var file = inp && inp.files && inp.files[0];
+          if (!file) { global.Ui.toast('Choose an image file first.', 'error'); return; }
+          try {
+            await global.Api.uploadDomainImage(file);
+            global.Ui.toast(t('settings.domain.saved'), 'success');
+          } catch (err) { global.Ui.handleError(err, 'domain'); }
+        });
+        root.querySelector('[data-dom-logo-del]').addEventListener('click', function () {
+          global.Ui.confirmDialog('Remove domain logo?', async function () {
+            try {
+              await global.Api.deleteDomainImage();
+              global.Ui.toast(t('common.deleted'), 'success');
+            } catch (err) { global.Ui.handleError(err, 'domain'); }
+          }, { danger: true, confirmLabel: t('common.delete') });
+        });
+
+        root.querySelector('[data-domain-save]').addEventListener('click', async function (ev) {
+          if (ev && ev.preventDefault) ev.preventDefault();
           var dForm = root.querySelector('[data-domain-form]');
           var newName = dForm.querySelector('[name=domainDisplayName]').value.trim();
           var newRecovery = dForm.querySelector('[data-allow-recovery]').checked ? 'true' : 'false';
           var check = global.Validation.domainSettingsForm({ domainDisplayName: newName });
           if (!check.ok) { global.Ui.showFieldErrors(dForm, check.errors); return; }
           try {
-            if (newName !== curName) await global.Api.putDomainAttr('domain_display_name', [newName]);
+            if (newName !== curName) await global.Api.putDomainAttr('domain_display_name', newName ? [newName] : []);
             if (newRecovery !== curRecovery) await global.Api.putDomainAttr('domain_allow_account_recovery', [newRecovery]);
             curName = newName; curRecovery = newRecovery;
             global.Ui.toast(t('settings.domain.saved'), 'success');
@@ -2707,13 +4055,16 @@
     var data = typeof json === 'string' ? JSON.parse(json) : json;
     var arr = data && data.groups ? data.groups : (Array.isArray(data) ? data : null);
     if (!arr) throw new Error(t('reports.diff.badFile', { file: fileName || 'file' }));
-    var out = {};
+    // Null-prototype maps: names/members come from a (possibly crafted)
+    // export file — plain {} objects would inherit "__proto__" reads and
+    // skew the diff.
+    var out = Object.create(null);
     for (var i = 0; i < arr.length; i++) {
       var g = arr[i] || {};
       var name = g.name || (g.attrs && global.Api.attr(g, 'name')) || '';
       if (!name) continue;
       var members = g.members || (g.attrs ? global.Api.attrs(g, 'member') : []) || [];
-      var set = {};
+      var set = Object.create(null);
       for (var m = 0; m < members.length; m++) set[global.Store.stripDomain(String(members[m]))] = true;
       out[name] = set;
     }
@@ -2722,7 +4073,7 @@
 
   function diffGroupExports(oldExp, newExp) {
     var rows = [];
-    var names = {};
+    var names = Object.create(null);
     var n;
     for (n in oldExp) names[n] = true;
     for (n in newExp) names[n] = true;
@@ -2761,6 +4112,7 @@
   }
 
   Pages.reports = async function (root) {
+    var epoch = routeEpoch();
     reportsState.people = null;
     root.innerHTML = '<h1 class="page-title">' + esc(t('reports.title')) + '</h1>' +
       '<p class="muted">' + esc(t('reports.help')) + '</p>' +
@@ -2774,8 +4126,8 @@
         <div data-exp-out></div>`) +
       card(t('reports.diff.title'), html`
         <p class="help">${esc(t('reports.diff.help'))}</p>
-        ${global.Ui.fieldHtml({ name: 'diffOld', label: t('reports.diff.old'), input: '<input class="input" type="file" name="diffOld" accept=".json,application/json"/>' })}
-        ${global.Ui.fieldHtml({ name: 'diffNew', label: t('reports.diff.new'), input: '<input class="input" type="file" name="diffNew" accept=".json,application/json"/>' })}
+        ${global.Ui.fieldHtml({ name: 'diffOld', label: t('reports.diff.old'), input: '<input class="input" id="f-diffOld" type="file" name="diffOld" accept=".json,application/json"/>' })}
+        ${global.Ui.fieldHtml({ name: 'diffNew', label: t('reports.diff.new'), input: '<input class="input" id="f-diffNew" type="file" name="diffNew" accept=".json,application/json"/>' })}
         <div class="btn-row"><button class="btn btn-primary" data-diff-run>${esc(t('reports.diff.run'))}</button></div>
         <div data-diff-out></div>`) +
       '</div>' +
@@ -2891,7 +4243,7 @@
           if ((global.Api.attr(data.groups[i], 'name') || '') === groupName) { grp = data.groups[i]; break; }
         }
         if (!grp) throw new Error('group not found');
-        var peopleSet = {};
+        var peopleSet = Object.create(null);
         for (i = 0; i < data.people.length; i++) {
           var pn = global.Api.attr(data.people[i], 'name') || '';
           if (pn) peopleSet[pn] = true;
@@ -2909,15 +4261,17 @@
         // read per person, exactly as the roadmap scoped this report.
         var idx = 0;
         async function worker() {
-          while (idx < persons.length) {
+          while (idx < persons.length && !isStale(epoch)) {
             var my = idx++;
             var name = persons[my];
             try {
               var st = await global.Api.getCredentialStatus(name);
+              if (isStale(epoch)) return;
               var cls = credClass(st);
               stats[cls]++;
               perRow.push({ name: name, cls: cls });
             } catch (err) {
+              if (isStale(epoch)) return;
               if (err && err.status === 403) {
                 stats.restricted++;
                 perRow.push({ name: name, cls: 'restricted' });
@@ -2930,6 +4284,7 @@
           }
         }
         await Promise.all([worker(), worker(), worker(), worker()]);
+        if (isStale(epoch)) return;
         perRow.sort(function (a, b) { return a.name.localeCompare(b.name); });
         var statKeys = ['passkeyOnly', 'withPasskey', 'noPasskey', 'none', 'restricted'];
         var chips = '';
@@ -2993,12 +4348,398 @@
     });
   };
 
+  // ======================================================================
+  // System & Directory (Schema, ACPs, System Config, Sync Accounts)
+  // ======================================================================
+  Pages.system = async function (root) {
+    var epoch = routeEpoch();
+    root.setAttribute('data-page', 'system');
+    if (!global.Store.canSystemAdmin || !global.Store.canSystemAdmin()) {
+      root.innerHTML = '<h1 class="page-title">' + esc(t('system.title')) + '</h1>' +
+        card(null, '<p class="muted">' + esc(t('system.denied')) + '</p>');
+      return;
+    }
+    root.innerHTML = '<h1 class="page-title">' + esc(t('system.title')) + '</h1>' + global.Ui.spinner();
+    try {
+      var results = await Promise.all([
+        global.Api.getSystem().catch(function () { return null; }),
+        global.Api.listSchemaAttrs().catch(function () { return null; }),
+        global.Api.listSchemaClasses().catch(function () { return null; }),
+        global.Api.listAccessProfiles().catch(function () { return null; }),
+        global.Api.listSyncAccounts().catch(function () { return null; }),
+        global.Api.listFeatures ? global.Api.listFeatures().catch(function () { return null; }) : Promise.resolve(null),
+        global.Api.listMessages ? global.Api.listMessages().catch(function () { return null; }) : Promise.resolve(null),
+        global.Api.listApplications ? global.Api.listApplications().catch(function () { return null; }) : Promise.resolve(null),
+        global.Api.listGroups().catch(function () { return []; })
+      ]);
+      if (isStale(epoch)) return;
+      var sys = results[0];
+      var attrs = results[1] || [];
+      var classes = results[2] || [];
+      var acps = results[3] || [];
+      var syncs = results[4] || [];
+      var featResp = results[5];
+      var features = (featResp && featResp.Resources) ? featResp.Resources : (Array.isArray(featResp) ? featResp : []);
+      var msgResp = results[6];
+      var messages = (msgResp && msgResp.Resources) ? msgResp.Resources : (Array.isArray(msgResp) ? msgResp : []);
+      var appResp = results[7];
+      var legacyApps = (appResp && appResp.Resources) ? appResp.Resources : (Array.isArray(appResp) ? appResp : []);
+      var allGroups = results[8] || [];
+
+      var badlist = sys ? global.Api.attrs(sys, 'badlist_password') : [];
+      var denied = sys ? global.Api.attrs(sys, 'denied_name') : [];
+      var sysCard = card(t('system.info'), html`
+        <div class="kv"><span class="kv-k">UUID</span><span class="kv-v"><code>${esc(sys ? (global.Api.attr(sys, 'uuid') || '—') : '—')}</code></span></div>
+        <div class="kv"><span class="kv-k">${esc(t('system.badlist'))}</span><span class="kv-v">${esc(String(badlist.length))} entries</span></div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" data-badlist-add>${esc(t('system.badlist.add'))}</button>
+          <button type="button" class="btn btn-sm btn-danger" data-badlist-del>${esc(t('system.badlist.remove'))}</button>
+        </div>
+        <div class="kv"><span class="kv-k">${esc(t('system.deniedNames'))}</span><span class="kv-v">${esc(denied.slice(0, 12).join(', ') || '—')}${denied.length > 12 ? ' (+' + (denied.length - 12) + ')' : ''}</span></div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" data-denied-add>${esc(t('system.denied.add'))}</button>
+          <button type="button" class="btn btn-sm btn-danger" data-denied-del>${esc(t('system.denied.remove'))}</button>
+        </div>`);
+
+      // Kanidm 1.12 Features (e.g. Account Signup)
+      var featRows = features.length
+        ? '<div class="table-wrap"><table class="table"><thead><tr><th scope="col">Feature</th><th scope="col">Status</th><th scope="col">' + esc(t('common.actions')) + '</th></tr></thead><tbody>' +
+          features.map(function (f) {
+            var fid = f.id || f.name || '';
+            var flabel = f.name || f.displayname || fid;
+            var on = f.enabled === true || f.feature_enabled === true || String(f.enabled) === 'true';
+            return '<tr><td><code>' + esc(flabel) + '</code></td>' +
+              '<td>' + global.Ui.badge(on ? t('common.enabled') : t('common.disabled'), on ? 'ok' : 'muted') + '</td>' +
+              '<td><button type="button" class="btn btn-sm" data-feat-toggle="' + esc(fid) + '" data-feat-next="' + (on ? 'false' : 'true') + '">' +
+              esc(on ? 'Disable' : 'Enable') + '</button></td></tr>';
+          }).join('') + '</tbody></table></div>'
+        : '<p class="muted">' + esc(t('system.features.empty')) + '</p>';
+      var featCard = card(t('system.features'), featRows);
+
+      // Outbound Messages Queue (/scim/v1/Message*)
+      var msgRows = messages.length
+        ? '<div class="table-wrap"><table class="table"><thead><tr><th scope="col">ID</th><th scope="col">Status / Send After</th><th scope="col">' + esc(t('common.actions')) + '</th></tr></thead><tbody>' +
+          messages.slice(0, 30).map(function (m) {
+            var mid = m.id || m.uuid || '';
+            var st = m.sent_at ? ('Sent ' + global.Ui.formatDateTime(m.sent_at)) : (m.send_after ? ('Queued ' + global.Ui.formatDateTime(m.send_after)) : 'Queued');
+            return '<tr><td><code>' + esc(mid) + '</code></td><td>' + esc(st) + '</td>' +
+              '<td><button type="button" class="btn btn-sm" data-msg-resend="' + esc(mid) + '">' + esc(t('system.messages.resend')) + '</button> ' +
+              '<button type="button" class="btn btn-sm" data-msg-sent="' + esc(mid) + '">' + esc(t('system.messages.markSent')) + '</button></td></tr>';
+          }).join('') + '</tbody></table></div>'
+        : '<p class="muted">' + esc(t('system.messages.empty')) + '</p>';
+      var msgCard = card(t('system.messages'), msgRows);
+
+      // Legacy Applications for App Passwords (/scim/v1/Application*)
+      var appRows = legacyApps.length
+        ? '<div class="table-wrap"><table class="table"><thead><tr><th scope="col">Name</th><th scope="col">Display Name</th><th scope="col">Linked Group</th><th scope="col">' + esc(t('common.actions')) + '</th></tr></thead><tbody>' +
+          legacyApps.map(function (a) {
+            var anm = a.name || a.id || '';
+            var aid = a.id || anm;
+            var lg = (a.linked_group && (a.linked_group.value || a.linked_group.uuid)) || '—';
+            return '<tr><td><code>' + esc(anm) + '</code></td><td>' + esc(a.displayname || '—') + '</td><td><code>' + esc(lg) + '</code></td>' +
+              '<td><button type="button" class="btn btn-sm btn-danger" data-lapp-del="' + esc(aid) + '">' + esc(t('common.delete')) + '</button></td></tr>';
+          }).join('') + '</tbody></table></div>'
+        : '<p class="muted">' + esc(t('system.apps.empty')) + '</p>';
+      var legacyAppsCard = card(t('system.apps'), appRows +
+        (global.Store.canManageApplications && global.Store.canManageApplications()
+          ? '<p><button type="button" class="btn btn-primary btn-sm" data-lapp-new>' + esc(t('system.apps.new')) + '</button></p>' : ''));
+
+      var syncRows = syncs.length
+        ? '<div class="table-wrap"><table class="table"><thead><tr><th scope="col">Name</th><th scope="col">Description</th><th scope="col">' + esc(t('common.actions')) + '</th></tr></thead><tbody>' +
+          syncs.map(function (s) {
+            var nm = global.Api.attr(s, 'name') || global.Api.attr(s, 'uuid') || '';
+            return '<tr><td><code>' + esc(nm) + '</code></td><td>' + esc(global.Api.attr(s, 'description') || '—') + '</td>' +
+              '<td><button type="button" class="btn btn-sm" data-sync-tok="' + esc(nm) + '">' + esc(t('system.sync.token')) + '</button> ' +
+              '<button type="button" class="btn btn-sm btn-danger" data-sync-del-tok="' + esc(nm) + '">' + esc(t('system.sync.revokeToken')) + '</button> ' +
+              '<button type="button" class="btn btn-sm btn-danger" data-sync-finalise="' + esc(nm) + '">' + esc(t('system.sync.finalise')) + '</button> ' +
+              '<button type="button" class="btn btn-sm btn-danger" data-sync-terminate="' + esc(nm) + '">' + esc(t('system.sync.terminate')) + '</button></td></tr>';
+          }).join('') + '</tbody></table></div>'
+        : '<p class="muted">' + esc(t('system.sync.empty')) + '</p>';
+      var syncCard = card(t('system.sync'), syncRows +
+        (global.Store.canDomainAdmin() ? '<p><button type="button" class="btn btn-primary btn-sm" data-sync-new>' + esc(t('system.sync.new')) + '</button></p>' : ''));
+
+      var acpHtml = acps.length
+        ? '<div class="table-wrap"><table class="table"><thead><tr><th scope="col">Name</th><th scope="col">Enabled</th><th scope="col">Description</th></tr></thead><tbody>' +
+          acps.slice(0, 40).map(function (a) {
+            return '<tr><td><code>' + esc(global.Api.attr(a, 'name') || '—') + '</code></td>' +
+              '<td>' + global.Ui.badge(global.Api.attr(a, 'acp_enable') === 'true' ? 'enabled' : 'disabled', global.Api.attr(a, 'acp_enable') === 'true' ? 'ok' : 'muted') + '</td>' +
+              '<td>' + esc(global.Api.attr(a, 'description') || '—') + '</td></tr>';
+          }).join('') + '</tbody></table></div>' + (acps.length > 40 ? '<p class="muted">Showing 40 of ' + acps.length + ' profiles (use Console for full list).</p>' : '')
+        : '<p class="muted">' + esc(t('table.empty')) + '</p>';
+      var acpCard = card(t('system.acp'), acpHtml);
+
+      var schemaCard = card(t('system.schema'),
+        '<div class="kv"><span class="kv-k">' + esc(t('system.schema.attrs')) + '</span><span class="kv-v">' + esc(String(attrs.length)) + '</span></div>' +
+        '<div class="kv"><span class="kv-k">' + esc(t('system.schema.classes')) + '</span><span class="kv-v">' + esc(String(classes.length)) + '</span></div>' +
+        '<div class="inline-form"><input class="input" type="search" data-schema-q placeholder="Filter schema attributes & classes…" aria-label="Filter schema"/></div>' +
+        '<div data-schema-list></div>');
+
+      root.innerHTML = '<h1 class="page-title">' + esc(t('system.title')) + '</h1>' +
+        '<div class="grid-2">' + sysCard + featCard + '</div>' +
+        '<div class="grid-2">' + legacyAppsCard + msgCard + '</div>' +
+        syncCard + schemaCard + acpCard;
+
+      // Render searchable Schema Explorer
+      function renderSchemaList(q) {
+        var box = root.querySelector('[data-schema-list]');
+        if (!box) return;
+        q = String(q || '').trim().toLowerCase();
+        var items = [];
+        for (var ai = 0; ai < attrs.length; ai++) {
+          var an = global.Api.attr(attrs[ai], 'attributename') || global.Api.attr(attrs[ai], 'name') || '';
+          var ad = global.Api.attr(attrs[ai], 'description') || '';
+          if (!q || an.toLowerCase().indexOf(q) >= 0 || ad.toLowerCase().indexOf(q) >= 0) {
+            items.push({ kind: 'attr', name: an, desc: ad });
+          }
+        }
+        for (var ci = 0; ci < classes.length; ci++) {
+          var cn = global.Api.attr(classes[ci], 'classname') || global.Api.attr(classes[ci], 'name') || '';
+          var cd = global.Api.attr(classes[ci], 'description') || '';
+          if (!q || cn.toLowerCase().indexOf(q) >= 0 || cd.toLowerCase().indexOf(q) >= 0) {
+            items.push({ kind: 'class', name: cn, desc: cd });
+          }
+        }
+        if (!items.length) { box.innerHTML = '<p class="muted">' + esc(t('table.empty')) + '</p>'; return; }
+        box.innerHTML = '<div class="table-wrap"><table class="table"><thead><tr><th scope="col">Kind</th><th scope="col">Name</th><th scope="col">Description</th></tr></thead><tbody>' +
+          items.slice(0, 25).map(function (it) {
+            return '<tr><td>' + global.Ui.badge(it.kind, it.kind === 'class' ? 'info' : 'muted') + '</td><td><code>' + esc(it.name) + '</code></td><td>' + esc(it.desc || '—') + '</td></tr>';
+          }).join('') + '</tbody></table></div>' + (items.length > 25 ? '<p class="muted">Showing 25 of ' + items.length + ' matches.</p>' : '');
+      }
+      renderSchemaList('');
+      var schemaIn = root.querySelector('[data-schema-q]');
+      if (schemaIn) schemaIn.addEventListener('input', global.Ui.debounce(function () { renderSchemaList(schemaIn.value); }, 150));
+
+      // Wire Badlist & Denied Names add/remove
+      function bindSysAttrBtn(sel, attrName, isAdd, titleText, labelText) {
+        var btn = root.querySelector(sel);
+        if (!btn) return;
+        btn.addEventListener('click', function () {
+          var body = '<form novalidate>' + global.Ui.fieldHtml({ name: 'vals', label: labelText, required: true, placeholder: 'one or more comma/space-separated values' }) + '</form>';
+          var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+            '<button type="button" class="btn ' + (isAdd ? 'btn-primary' : 'btn-danger') + '" data-submit>' + esc(isAdd ? t('common.save') : t('common.delete')) + '</button>';
+          global.Ui.openModal({
+            title: titleText, body: body, footer: foot,
+            onMount: function (el, close) {
+              el.querySelector('[data-cancel]').addEventListener('click', close);
+              el.querySelector('[data-submit]').addEventListener('click', async function () {
+                var vals = el.querySelector('[name=vals]').value.trim().split(/[\s,]+/).filter(Boolean);
+                if (!vals.length) return;
+                try {
+                  if (isAdd) await global.Api.postSystemAttr(attrName, vals);
+                  else await global.Api.deleteSystemAttr(attrName, vals);
+                  close();
+                  global.Ui.toast(t('common.saved'), 'success');
+                  Pages.system(root);
+                } catch (err) { global.Ui.handleError(err, 'system'); }
+              });
+            }
+          });
+        });
+      }
+      bindSysAttrBtn('[data-badlist-add]', 'badlist_password', true, t('system.badlist.add'), 'Passwords to block');
+      bindSysAttrBtn('[data-badlist-del]', 'badlist_password', false, t('system.badlist.remove'), 'Passwords to remove from badlist');
+      bindSysAttrBtn('[data-denied-add]', 'denied_name', true, t('system.denied.add'), 'Denied usernames');
+      bindSysAttrBtn('[data-denied-del]', 'denied_name', false, t('system.denied.remove'), 'Denied names to remove');
+
+      // Wire Kanidm 1.12 Features enable/disable
+      var featBtns = root.querySelectorAll('[data-feat-toggle]');
+      for (var fi = 0; fi < featBtns.length; fi++) {
+        (function (btn) {
+          btn.addEventListener('click', async function () {
+            var fid = btn.getAttribute('data-feat-toggle');
+            var nextOn = btn.getAttribute('data-feat-next') === 'true';
+            try {
+              await global.Api.setFeatureEnabled(fid, nextOn);
+              global.Ui.toast(t('common.saved'), 'success');
+              Pages.system(root);
+            } catch (err) { global.Ui.handleError(err, 'system'); }
+          });
+        })(featBtns[fi]);
+      }
+
+      // Wire Outbound Messages Resend / Mark Sent
+      var resendBtns = root.querySelectorAll('[data-msg-resend]');
+      for (var ri = 0; ri < resendBtns.length; ri++) {
+        (function (btn) {
+          btn.addEventListener('click', async function () {
+            try {
+              await global.Api.resendMessage(btn.getAttribute('data-msg-resend'));
+              global.Ui.toast(t('common.saved'), 'success');
+              Pages.system(root);
+            } catch (err) { global.Ui.handleError(err, 'system'); }
+          });
+        })(resendBtns[ri]);
+      }
+      var sentBtns = root.querySelectorAll('[data-msg-sent]');
+      for (var si = 0; si < sentBtns.length; si++) {
+        (function (btn) {
+          btn.addEventListener('click', async function () {
+            try {
+              await global.Api.markMessageSent(btn.getAttribute('data-msg-sent'));
+              global.Ui.toast(t('common.saved'), 'success');
+              Pages.system(root);
+            } catch (err) { global.Ui.handleError(err, 'system'); }
+          });
+        })(sentBtns[si]);
+      }
+
+      // Wire Legacy Applications (create / delete)
+      var newLapp = root.querySelector('[data-lapp-new]');
+      if (newLapp) newLapp.addEventListener('click', function () {
+        var grpOpts = allGroups.map(function (g) {
+          var gn = global.Api.attr(g, 'name') || '';
+          var gu = global.Api.attr(g, 'uuid') || '';
+          return gn && gu ? '<option value="' + esc(gu) + ':' + esc(gn) + '">' + esc(gn) + '</option>' : '';
+        }).join('');
+        var body = '<form novalidate>' +
+          global.Ui.fieldHtml({ name: 'name', label: 'Application name', required: true, placeholder: 'imap_mail' }) +
+          global.Ui.fieldHtml({ name: 'displayname', label: 'Display name', required: true, placeholder: 'IMAP Mail' }) +
+          global.Ui.fieldHtml({ name: 'linkedGroup', label: 'Linked group', required: true,
+            input: '<select class="input" id="f-linkedGroup" name="linkedGroup">' + grpOpts + '</select>' }) +
+          '</form>';
+        var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+          '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.create')) + '</button>';
+        global.Ui.openModal({
+          title: t('system.apps.new'), body: body, footer: foot,
+          onMount: function (el, close) {
+            el.querySelector('[data-cancel]').addEventListener('click', close);
+            el.querySelector('[data-submit]').addEventListener('click', async function () {
+              var nm = el.querySelector('[name=name]').value.trim();
+              var dn = el.querySelector('[name=displayname]').value.trim();
+              var lgVal = el.querySelector('[name=linkedGroup]').value;
+              var parts = lgVal.split(':');
+              var v = global.Validation.username(nm);
+              if (!v.ok) { global.Ui.showFieldErrors(el, { name: v.message }); return; }
+              if (!dn || parts.length < 2) { global.Ui.toast('Display name and linked group are required.', 'error'); return; }
+              try {
+                await global.Api.createApplication({ name: nm, displayname: dn, linkedGroupUuid: parts[0], linkedGroupName: parts.slice(1).join(':') });
+                close();
+                global.Ui.toast(t('common.saved'), 'success');
+                Pages.system(root);
+              } catch (err) { global.Ui.handleError(err, 'system'); }
+            });
+          }
+        });
+      });
+      var delLappBtns = root.querySelectorAll('[data-lapp-del]');
+      for (var la = 0; la < delLappBtns.length; la++) {
+        (function (btn) {
+          btn.addEventListener('click', function () {
+            var aid = btn.getAttribute('data-lapp-del');
+            global.Ui.confirmDialog('Delete legacy application "' + aid + '"?', async function () {
+              try {
+                await global.Api.deleteApplication(aid);
+                global.Ui.toast(t('common.deleted'), 'success');
+                Pages.system(root);
+              } catch (err) { global.Ui.handleError(err, 'system'); }
+            }, { danger: true, confirmLabel: t('common.delete') });
+          });
+        })(delLappBtns[la]);
+      }
+
+      // Wire Sync Accounts finalise & terminate
+      var finBtns = root.querySelectorAll('[data-sync-finalise]');
+      for (var fni = 0; fni < finBtns.length; fni++) {
+        (function (btn) {
+          btn.addEventListener('click', function () {
+            var nm = btn.getAttribute('data-sync-finalise');
+            global.Ui.confirmDialog('Finalise sync account "' + nm + '"? Synced entries will become locally managed permanently.', async function () {
+              try {
+                await global.Api.finaliseSyncAccount(nm);
+                global.Ui.toast(t('common.saved'), 'success');
+                Pages.system(root);
+              } catch (err) { global.Ui.handleError(err, 'domain'); }
+            }, { danger: true, confirmLabel: t('system.sync.finalise') });
+          });
+        })(finBtns[fni]);
+      }
+      var termBtns = root.querySelectorAll('[data-sync-terminate]');
+      for (var tmi = 0; tmi < termBtns.length; tmi++) {
+        (function (btn) {
+          btn.addEventListener('click', function () {
+            var nm = btn.getAttribute('data-sync-terminate');
+            global.Ui.confirmDialog('Terminate sync account "' + nm + '"? All entries owned by this sync account will be deleted!', async function () {
+              try {
+                await global.Api.terminateSyncAccount(nm);
+                global.Ui.toast(t('common.deleted'), 'success');
+                Pages.system(root);
+              } catch (err) { global.Ui.handleError(err, 'domain'); }
+            }, { danger: true, confirmLabel: t('system.sync.terminate') });
+          });
+        })(termBtns[tmi]);
+      }
+
+      var newSync = root.querySelector('[data-sync-new]');
+      if (newSync) newSync.addEventListener('click', function () {
+        var body = '<form novalidate>' +
+          global.Ui.fieldHtml({ name: 'name', label: 'Sync account name', required: true, placeholder: 'sync_ldap' }) +
+          global.Ui.fieldHtml({ name: 'description', label: 'Description' }) + '</form>';
+        var foot = '<button type="button" class="btn" data-cancel>' + esc(t('common.cancel')) + '</button>' +
+          '<button type="button" class="btn btn-primary" data-submit>' + esc(t('common.create')) + '</button>';
+        global.Ui.openModal({
+          title: t('system.sync.new'), body: body, footer: foot,
+          onMount: function (el, close) {
+            el.querySelector('[data-cancel]').addEventListener('click', close);
+            el.querySelector('[data-submit]').addEventListener('click', async function () {
+              var nm = el.querySelector('[name=name]').value.trim();
+              var desc = el.querySelector('[name=description]').value.trim();
+              var r = global.Validation.username(nm);
+              if (!r.ok) { global.Ui.showFieldErrors(el, { name: r.message }); return; }
+              try {
+                await global.Api.createSyncAccount({ name: nm, description: desc });
+                close();
+                global.Ui.toast(t('common.saved'), 'success');
+                Pages.system(root);
+              } catch (err) { global.Ui.handleError(err, 'domain'); }
+            });
+          }
+        });
+      });
+
+      var tokBtns = root.querySelectorAll('[data-sync-tok]');
+      for (var ti = 0; ti < tokBtns.length; ti++) {
+        (function (btn) {
+          btn.addEventListener('click', async function () {
+            var nm = btn.getAttribute('data-sync-tok');
+            try {
+              var tok = await global.Api.generateSyncToken(nm, 'shenasa-sync');
+              global.Ui.openModal({
+                title: t('system.sync.token'),
+                body: '<p><strong>' + esc(t('svc.tokens.once')) + '</strong></p><p><code class="break-all">' + esc(String(tok || '')) + '</code></p>',
+                wide: true, sticky: true
+              });
+            } catch (err) { global.Ui.handleError(err, 'domain'); }
+          });
+        })(tokBtns[ti]);
+      }
+      var delTokBtns = root.querySelectorAll('[data-sync-del-tok]');
+      for (var dti = 0; dti < delTokBtns.length; dti++) {
+        (function (btn) {
+          btn.addEventListener('click', function () {
+            var nm = btn.getAttribute('data-sync-del-tok');
+            global.Ui.confirmDialog('Destroy sync token for "' + nm + '"?', async function () {
+              try {
+                await global.Api.destroySyncToken(nm);
+                global.Ui.toast(t('common.deleted'), 'success');
+              } catch (err) { global.Ui.handleError(err, 'domain'); }
+            }, { danger: true, confirmLabel: t('common.delete') });
+          });
+        })(delTokBtns[dti]);
+      }
+    } catch (err) {
+      if (!isStale(epoch)) loadError(root, err, 'system');
+    }
+  };
+
   // Pure helpers, exported for the self-test suite (and embedders).
   global.ShenaReports = {
+    parseCsv: parseCsv,
     parseGroupExport: parseGroupExport,
     diffGroupExports: diffGroupExports,
     credClass: credClass,
-    membershipImportPlan: membershipImportPlan
+    membershipImportPlan: membershipImportPlan,
+    isAccountPolicyGroup: isAccountPolicyGroup,
+    computeEffectivePolicy: computeEffectivePolicy
   };
 
   global.Pages = Pages;

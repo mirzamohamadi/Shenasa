@@ -55,7 +55,7 @@ release: check ## Build a versioned static bundle in dist/
 	@version=$$(node -p "require('./package.json').version"); \
 	mkdir -p dist/shenasa-ui-$$version; \
 	cp index.html dist/shenasa-ui-$$version/; \
-	cp -r css js dist/shenasa-ui-$$version/; \
+	cp -r css js locales dist/shenasa-ui-$$version/; \
 	cd dist && tar -czf shenasa-ui-$$version.tar.gz shenasa-ui-$$version; \
 	echo "dist/shenasa-ui-$$version.tar.gz"
 

@@ -11,6 +11,8 @@
   function t(k, v) { return global.t(k, v); }
 
   var App = {};
+  var _routeEpoch = 0;
+  App.routeEpoch = function () { return _routeEpoch; };
 
   // ----------------------------------------------------------------------
   // Theming
@@ -39,22 +41,27 @@
   // ----------------------------------------------------------------------
   // Navigation definition (RBAC-gated UI only; server enforces real authZ)
   // ----------------------------------------------------------------------
-  function navItems() {
+  function navItems(access) {
+    if (access && !access.admin) return global.ShenasaAccess.menu(access);
     // Only pages backed by REAL Kanidm 1.10 endpoints are listed. Kanidm
     // has no REST API for reading the audit log, invitations, or managing
     // other sessions — dead menu items for them were removed.
     var items = [
       { hash: '#/dashboard', label: t('nav.dashboard'), show: true },
       { hash: '#/users', label: t('nav.users'), show: global.Store.canManagePeople() || global.Store.canReadPii() },
+      { hash: '#/policies', label: t('nav.policies'), show: global.Store.canManageAccountPolicy() || global.Store.canEditGroupMembers() || global.Store.canManageGroups() },
       { hash: '#/groups', label: t('nav.groups'), show: global.Store.canManageGroups() || global.Store.canEditGroupMembers() || global.Store.canManagePeople() },
       { hash: '#/reports', label: t('nav.reports'), show: global.Store.canManagePeople() },
       { hash: '#/apps', label: t('nav.apps'), show: global.Store.canManageOauth2() },
       { hash: '#/svcaccounts', label: t('nav.svcaccounts'), show: global.Store.canManageServiceAccounts() },
       { hash: '#/recycle', label: t('nav.recycle'), show: global.Store.canRecycleBin() },
       { hash: '#/sessions', label: t('nav.sessions'), show: true },
+      { hash: '#/system', label: t('nav.system'), show: global.Store.canSystemAdmin() },
+      { hash: '#/console', label: t('nav.console'), show: global.Store.canUseConsole() },
       { hash: '#/profile', label: t('nav.profile'), show: true },
       { hash: '#/settings', label: t('nav.settings'), show: true }
     ];
+    if (access && access.admin) items.splice(3, 0, {hash:'#/access',label:'Shenasa access',show:true});
     return items;
   }
 
@@ -66,6 +73,26 @@
     var app = doc().getElementById('app-root');
     if (login) login.classList.toggle('hidden', id !== 'login');
     if (app) app.classList.toggle('hidden', id !== 'app');
+  }
+
+  // Cross-origin API banner: when the effective API/OIDC origin differs
+  // from the origin the UI is served from, say so PROMINENTLY on the login
+  // card. This is legitimate for two-domain deployments (and loopback dev
+  // hosts, which are skipped) — but it is also exactly the state a crafted
+  // phishing link creates, so the user must see and judge it.
+  function apiOriginMismatch() {
+    var base = global.ShenaConfig.oauthBase();
+    var loc = global.location;
+    if (!base || !loc) return '';
+    var m = /^([a-z][a-z0-9+.-]*:\/\/[^/?#\s]+)/i.exec(base);
+    var apiOrigin = m ? m[1].toLowerCase() : '';
+    var pageOrigin = loc.origin ? String(loc.origin).toLowerCase()
+      : (loc.href ? /^([a-z][a-z0-9+.-]*:\/\/[^/?#\s]*)/i.exec(loc.href)[0].toLowerCase() : '');
+    if (!apiOrigin || !pageOrigin || apiOrigin === pageOrigin) return '';
+    // Dev quick start: a loopback-served UI legitimately points at a
+    // remote server — no banner.
+    if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(pageOrigin)) return '';
+    return apiOrigin;
   }
 
   function renderLogin(msg, passkeyStep) {
@@ -100,11 +127,16 @@
         '<code>' + esc(global.ShenaConfig.oauthBase()) + '</code></p>';
     }
 
+    var crossOriginApi = apiOriginMismatch();
     var html = '<main class="login-wrap">' +
       '<div class="login-card">' +
       '<div class="login-brand"><span class="brand-mark" aria-hidden="true">S</span>' +
       '<h1 class="brand-name">' + esc(t('app.title')) + '</h1>' +
       '<p class="brand-sub">' + esc(t('app.subtitle')) + '</p></div>' +
+      (crossOriginApi
+        ? '<div class="login-warn" role="alert"><strong>' + esc(t('login.apiwarn.title')) + ':</strong> ' +
+          esc(t('login.apiwarn.body', { origin: crossOriginApi })) + '</div>'
+        : '') +
       (msg ? '<p class="login-msg">' + esc(msg) + '</p>' : '') +
       actions +
       '</div></main>';
@@ -159,7 +191,9 @@
       saveApi.addEventListener('click', function () {
         var v = root.querySelector('#login-api-url').value.trim();
         if (!v) { global.Ui.toast('API URL is required.', 'error'); return; }
-        global.ShenaConfig.save({ apiUrl: v });
+        if (!global.ShenaConfig.save({ apiUrl: v })) {
+          global.Ui.toast(t('settings.save.failed'), 'error', 7000);
+        }
         global.SHENASA_CONFIG.apiUrl = v;
         renderLogin();
       });
@@ -188,7 +222,7 @@
     if (!btn) return;
     btn.addEventListener('click', async function () {
       btn.disabled = true;
-      btn.textContent = esc(t('session.stepup.busy'));
+      btn.textContent = t('session.stepup.busy');
       try {
         await global.Auth.stepUp();
         global.Ui.toast(t('session.stepup.ok'), 'success');
@@ -200,7 +234,7 @@
     });
   }
 
-  function renderShell() {
+  function renderShell(access) {
     // The app shell only exists post-sign-in, so rendering it must also
     // reveal it. index.html starts with BOTH roots hidden; show() had only
     // been called from the pre-login settings route, which left a fully
@@ -208,7 +242,7 @@
     show('app');
     var root = doc().getElementById('app-root');
     var user = global.Store.user || {};
-    var items = navItems();
+    var items = navItems(access);
     var hash = global.location.hash || '#/dashboard';
 
     var nav = '<nav class="sidebar" aria-label="Primary"><ul class="nav-list">';
@@ -271,7 +305,8 @@
   // ----------------------------------------------------------------------
   // Router
   // ----------------------------------------------------------------------
-  function route() {
+  async function route() {
+    _routeEpoch++;
     var hash = global.location.hash || '#/dashboard';
     var path = hash.replace(/^#\/?/, '');
     var seg = path.split('/').map(function (s) {
@@ -287,15 +322,32 @@
     // rescue on the login page itself.
     if (!global.Store.isSignedIn()) { renderLogin(); return; }
 
-    renderShell();
+    var access = null;
+    if (global.SHENASA_RBAC) {
+      var current = _routeEpoch;
+      try {
+        access = await global.ShenasaAccess.load();
+        if (!access || typeof access.admin !== 'boolean' || !Array.isArray(access.allow)) throw Error('Invalid access response');
+      } catch (e) {
+        if (current !== _routeEpoch) return;
+        renderShell({admin:false,allow:[]});
+        view().innerHTML = global.Ui.emptyState('Unable to verify Shenasa access', e.message);
+        return;
+      }
+      if (current !== _routeEpoch || !global.Store.isSignedIn()) return;
+    }
+    renderShell(access);
     var main = doc().getElementById('view');
     main.removeAttribute('data-page');
+    if (access && !access.admin) return global.ShenasaAccess.limited(main, access, seg[0]);
+    if (access && seg[0] === 'access') return global.ShenasaAccess.manage(main);
 
     switch (seg[0]) {
       case '':
       case 'dashboard': return void global.Pages.dashboard(main);
       case 'users':
         return void (seg[1] ? global.Pages.userDetail(main, seg[1]) : global.Pages.users(main));
+      case 'policies': return void global.Pages.policies(main, seg[1]);
       case 'groups':
         return void (seg[1] ? global.Pages.groupDetail(main, seg[1]) : global.Pages.groups(main));
       case 'apps':
@@ -304,6 +356,8 @@
         return void (seg[1] ? global.Pages.serviceAccountDetail(main, seg[1]) : global.Pages.serviceAccounts(main));
       case 'recycle': return void global.Pages.recycle(main);
       case 'sessions': return void global.Pages.sessions(main);
+      case 'system': return void global.Pages.system(main);
+      case 'console': return void (global.Pages.console ? global.Pages.console(main) : global.ShenaConsole.render(main));
       case 'profile': return void global.Pages.profile(main);
       case 'reports': return void global.Pages.reports(main);
       case 'settings': return void global.Pages.settings(main);
@@ -415,7 +469,7 @@
     }
 
     var params = global.ShenaConfig.parseQuery(global.location ? global.location.search : '');
-    if (params.code) {
+    if (params.code || params.error) {
       try {
         await global.Auth.handleRedirectCallback(global.location.search);
         // Clean the sensitive query parameters from the address bar.

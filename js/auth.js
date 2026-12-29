@@ -63,9 +63,11 @@
     if (parts.length !== 3) return null;
     try {
       var bytes = b64urlDecode(parts[1]);
-      var json = '';
-      for (var i = 0; i < bytes.length; i++) json += String.fromCharCode(bytes[i]);
-      json = decodeURIComponent(escape(json)); // UTF-8 safe
+      // TextDecoder is the correct UTF-8 path; the legacy escape() decode
+      // (Annex B) is only a fallback for environments without TextDecoder.
+      var json = (typeof TextDecoder === 'function')
+        ? new TextDecoder('utf-8').decode(bytes)
+        : decodeURIComponent(escape(String.fromCharCode.apply(null, bytes)));
       return JSON.parse(json);
     } catch (e) {
       return null;
@@ -112,8 +114,17 @@
       if (!audOk) {
         throw new Error('ID token was not issued for this client (aud mismatch). Sign-in aborted.');
       }
+      // OIDC Core §3.1.3.7: a multi-audience ID token MUST carry azp equal
+      // to this client. Latent today (Kanidm issues single-audience
+      // tokens), but an array-form aud without azp would otherwise accept
+      // a token minted for a different client that merely lists us.
+      if (aud && typeof aud !== 'string' && claims.azp !== expected.audience) {
+        throw new Error('ID token azp does not name this client. Sign-in aborted.');
+      }
       var now = Math.floor(Date.now() / 1000);
-      if (typeof claims.exp !== 'number' || claims.exp <= now) {
+      // 60 s clock-skew allowance: a strict exp boundary rejects tokens
+      // seconds from expiry on skewed clients (UX, not a security window).
+      if (typeof claims.exp !== 'number' || claims.exp <= now - 60) {
         throw new Error('ID token is expired or carries no expiry. Sign-in aborted.');
       }
       // Kanidm echoes the nonce into the id_token (verified in the 1.10
@@ -170,9 +181,18 @@
       global.location.assign(url);
     },
 
-    // Handles the redirect back to the SPA: ?code=..&state=..
+    // Handles the redirect back to the SPA: ?code=..&state=.. — or an OAuth
+    // error response (?error=access_denied&error_description=..), which used
+    // to be silently ignored (error params left in the address bar, no
+    // message).
     handleRedirectCallback: async function (search) {
       var q = global.ShenaConfig.parseQuery(search || (global.location && global.location.search));
+      if (q.error) {
+        var desc = q.error_description || q.error;
+        var e = new Error('Sign-in failed: ' + desc + ' (' + q.error + ')');
+        e.oidcError = q.error;
+        throw e;
+      }
       if (!q.code) return false;
       var stored = null;
       try { stored = JSON.parse(global.sessionStorage.getItem(PKCE_KEY) || 'null'); } catch (e) {}
@@ -204,7 +224,9 @@
         try { detail = await res.text(); } catch (e) {}
         throw new Error('Token exchange failed (' + res.status + '). ' + detail.slice(0, 200));
       }
-      var tokens = await res.json();
+      var tokens;
+      try { tokens = await res.json(); }
+      catch (e) { throw new Error('Token endpoint returned an invalid JSON body.'); }
       var claims = decodeJwt(tokens.id_token) || {};
       // Claims binding checks (issuer, audience, expiry, nonce) — see
       // Auth.validateClaims. Anything that was not minted by our server,
@@ -528,9 +550,25 @@
     //   - cross-origin API: fetch would be blocked by CORS, so the caller
     //     must top-level navigate to logoutUrl; the user lands on Kanidm's
     //     own login page, fully signed out.
-    // Note: a passkey-mode bearer token is also still valid until its
-    // expiry — Kanidm 1.10 exposes no token-revocation endpoint.
+    // Note: when a bearer token is held (passkey sign-in or post-step-up),
+    // we ALSO call GET /v1/logout with that bearer token before clearing
+    // Store so the server revokes the UserAuthToken immediately
+    // (verified in server/core/src/https/v1.rs:201).
     signOut: async function () {
+      var token = global.Store && global.Store.user ? global.Store.user.token : '';
+      var apiUrl = global.ShenaConfig.apiUrl();
+      if (token && apiUrl && global.ShenaConfig.isSafeHttpUrl(apiUrl)) {
+        try {
+          await global.fetch(apiUrl + '/logout', {
+            method: 'GET',
+            headers: {
+              'Accept': 'application/json',
+              'Authorization': 'Bearer ' + token
+            },
+            credentials: 'include'
+          });
+        } catch (e) { /* best-effort token revocation; proceed with local/cookie logout */ }
+      }
       global.Store.clear();
       var base = global.ShenaConfig.oauthBase();
       if (!base || !global.ShenaConfig.isSafeHttpUrl(base)) {

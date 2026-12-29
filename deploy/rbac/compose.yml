@@ -1,0 +1,24 @@
+services:
+  shenasa-access:
+    image: node:24-alpine
+    restart: unless-stopped
+    command: ["node", "/app/server.js"]
+    read_only: true
+    environment:
+      PUBLIC_ORIGIN: https://${SHENASA_HOST:?set SHENASA_HOST}
+      ADMIN_GROUPS: ${ADMIN_GROUPS:?set full administrator group SPNs}
+      IDM_HOST: kanidm
+      NODE_EXTRA_CA_CERTS: /tls/ca.pem
+    volumes:
+      - ./rbac/server.js:/app/server.js:ro
+      - ./tls/ca.pem:/tls/ca.pem:ro
+      - shenasa_roles:/data
+  caddy:
+    environment:
+      SHENASA_IDM: kanidm
+      SHENASA_HOST: ${SHENASA_HOST:?set SHENASA_HOST}
+    volumes:
+      - ./rbac/Caddyfile.fragment:/etc/caddy/access.caddy:ro
+      - ./tls/ca.pem:/tls/ca.pem:ro
+volumes:
+  shenasa_roles:

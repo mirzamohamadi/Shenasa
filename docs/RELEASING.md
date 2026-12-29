@@ -1,11 +1,7 @@
 # Releasing Shenasa (maintainer guide)
 
-How to cut a release and publish it on GitHub.
-
-**Current tag to publish: v1.3.0.** Exact title, About text, commit,
-tag message and release notes are in
-[`docs/GITHUB-RELEASE-v1.3.0.md`](GITHUB-RELEASE-v1.3.0.md). GitHub
-still only has `v1.0.0` and `v1.1.0`. Do not also create `v1.3.1`.
+How to cut a release and publish it on GitHub. For v1.1.0 the exact
+commands and the ready-to-paste release text are in §3.
 
 Repository: <https://github.com/mirzamohamadi/shenasa>
 

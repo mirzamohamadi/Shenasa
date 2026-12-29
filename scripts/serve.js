@@ -34,8 +34,8 @@ const MIME = {
 const allowFrame = process.env.SHENASA_ALLOW_FRAME === '1';
 const HEADERS = {
   'Content-Security-Policy': allowFrame
-    ? "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'"
-    : "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    ? "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; base-uri 'self'; form-action 'self'"
+    : "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer'
 };
@@ -49,6 +49,13 @@ function resolveSafe(urlPath) {
   const parts = rel.split(/[/\\]/);
   // Never serve VCS / hidden files from the dev server (.git, .env, …).
   if (parts.some((p) => p === '.git' || (p && p.charAt(0) === '.'))) return null;
+  // The dotfile filter alone does not protect the deploy secrets: these
+  // non-dot paths hold the TLS PRIVATE KEYS (and the quickstart CA key)
+  // and the rendered server configuration. Never serve them.
+  const relSlash = rel.replace(/\\/g, '/');
+  for (const blocked of ['deploy/tls', 'deploy/out', 'deploy/ui']) {
+    if (relSlash === blocked || relSlash.startsWith(blocked + '/')) return null;
+  }
   const abs = path.join(ROOT, rel);
   const rootPrefix = ROOT.endsWith(path.sep) ? ROOT : ROOT + path.sep;
   if (abs !== ROOT && !abs.startsWith(rootPrefix)) return null;
@@ -77,8 +84,18 @@ http.createServer((req, res) => {
   }
   const ext = path.extname(abs).toLowerCase();
   res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', ...HEADERS });
-  fs.createReadStream(abs).pipe(res);
-}).listen(PORT, () => {
-  console.log(`Shenasa dev server: http://localhost:${PORT}/`);
+  // A file that disappears (or becomes unreadable) between stat and stream
+  // used to emit an unhandled 'error' and crash the whole dev server.
+  const stream = fs.createReadStream(abs);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', ...HEADERS });
+      res.end('404 Not Found');
+    }
+    res.destroy();
+  });
+  stream.pipe(res);
+}).listen(PORT, '127.0.0.1', () => {
+  console.log(`Shenasa dev server: http://localhost:${PORT}/ (loopback only — it can serve repo files, never expose it)`);
   console.log('Set the Kanidm API URL via Settings or ?apiUrl=https://idm.example.com/v1');
 });

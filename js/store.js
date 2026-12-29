@@ -24,14 +24,22 @@
   var Store = {
     user: null,
 
+    // Monotonic session epoch, bumped on every sign-in/sign-out. The API
+    // layer keys its in-flight GET de-duplication on this too: a
+    // mid-flight sign-out/sign-in must not hand the NEW session the OLD
+    // session's in-flight response (the map is keyed by URL only otherwise).
+    sessionEpoch: 0,
+
     // ---- session lifecycle -------------------------------------------
     setUser: function (user) {
+      Store.sessionEpoch++;
       Store.user = user;
       try {
         global.sessionStorage.setItem(SESSION_KEY, JSON.stringify(user));
       } catch (e) { /* storage unavailable; session is memory-only */ }
     },
     clear: function () {
+      Store.sessionEpoch++;
       Store.user = null;
       try { global.sessionStorage.removeItem(SESSION_KEY); } catch (e) {}
     },
@@ -128,7 +136,7 @@
     //     widening, OAuth2 introspection attrs) — role mapping unchanged.
     //   - Auth scope semantics + privilege/session + recycle constants
     //     unchanged (process_uat_to_identity, constants/mod.rs).
-    SUPPORTED_KANIDM: [[1, 10], [1, 11]],
+    SUPPORTED_KANIDM: [[1, 10], [1, 11], [1, 12]],
     serverCompat: function () {
       var v = Store.serverVersionParsed();
       if (!v) return 'unknown';
@@ -138,7 +146,7 @@
       }
       return 'unsupported';
     },
-    SUPPORTED_KANIDM_LABEL: '1.10.x / 1.11.x',
+    SUPPORTED_KANIDM_LABEL: '1.10.x / 1.11.x / 1.12.x',
 
     // ---- role mapping -------------------------------------------------
     // Map group claims (SPNs) to bare role names: "idm_admins@domain" ->
@@ -219,6 +227,41 @@
     // (dl14/dl15 access.rs + groups.rs).
     canDomainAdmin: function () {
       return Store.hasAnyRole(['domain_admins']);
+    },
+    canManageUnix: function () {
+      return Store.hasAnyRole(['idm_unix_admins', 'idm_people_admins']);
+    },
+    canManageAccountPolicy: function () {
+      return Store.hasAnyRole(['idm_account_policy_admins']);
+    },
+    canManageRadius: function () {
+      return Store.hasAnyRole(['idm_radius_admins', 'idm_people_admins']);
+    },
+    canManageCerts: function () {
+      return Store.hasAnyRole(['idm_client_certificate_admins', 'idm_people_admins']);
+    },
+    canManageMessages: function () {
+      return Store.hasAnyRole(['idm_message_admins', 'system_admins']);
+    },
+    canManageApplications: function () {
+      return Store.hasAnyRole(['idm_application_admins', 'idm_admins']);
+    },
+    canSystemAdmin: function () {
+      return Store.hasAnyRole([
+        'system_admins', 'idm_schema_admins', 'idm_access_control_admins',
+        'domain_admins', 'idm_message_admins', 'idm_application_admins'
+      ]);
+    },
+    canUseConsole: function () {
+      return Store.hasAnyRole([
+        'idm_admins', 'system_admins', 'domain_admins',
+        'idm_people_admins', 'idm_group_admins', 'idm_oauth2_admins',
+        'idm_service_account_admins', 'idm_recycle_bin_admins',
+        'idm_access_control_admins', 'idm_schema_admins',
+        'idm_unix_admins', 'idm_account_policy_admins',
+        'idm_radius_admins', 'idm_client_certificate_admins',
+        'idm_message_admins', 'idm_application_admins'
+      ]);
     }
   };
 

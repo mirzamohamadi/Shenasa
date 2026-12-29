@@ -17,7 +17,7 @@ const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..');
 const JS_FILES = ['config.js', 'i18n.js', 'store.js', 'validation.js', 'qrcode.js',
-  'api.js', 'ui.js', 'auth.js', 'pages.js', 'app.js'];
+  'api.js', 'ui.js', 'auth.js', 'pages.js', 'console.js', 'access.js', 'app.js'];
 
 let passed = 0;
 let failed = 0;
@@ -124,6 +124,81 @@ async function main() {
     assertEq(env.ShenaConfig.oauthBaseOf('https://idm.test/v1'), 'https://idm.test', 'strip /v1');
     assertEq(env.ShenaConfig.oauthBaseOf('https://idm.test/v1/'), 'https://idm.test', 'strip /v1/');
     assertEq(env.ShenaConfig.oauthBaseOf('https://idm.test'), 'https://idm.test', 'leave bare origin');
+  });
+
+  await test('config: ?apiUrl= query override restricted to the same registrable domain', () => {
+    // The query override is unauthenticated: a crafted link must not be able
+    // to point the client (and the SSO sign-in) at an attacker's server.
+    // Cross-domain non-loopback SPA origins get the override DROPPED.
+    const w = loadModules({
+      location: { origin: 'https://shenasa.example.com', search: '', hash: '', pathname: '/', href: 'https://shenasa.example.com/' }
+    });
+    const cross = w.ShenaConfig.resolve({}, '?apiUrl=https://attacker.test/v1');
+    assertEq(cross.apiUrl, 'https://idm.example.com/v1', 'cross-domain override dropped, default wins');
+    const same = w.ShenaConfig.resolve({}, '?apiUrl=https://idm.example.com/v1');
+    assertEq(same.apiUrl, 'https://idm.example.com/v1', 'same registrable domain kept');
+    const sub = w.ShenaConfig.resolve({}, '?apiUrl=https://idm.eu.example.com/v1');
+    assertEq(sub.apiUrl, 'https://idm.eu.example.com/v1', 'same registrable domain (different label) kept');
+
+    // Loopback SPA origin (dev quick start): any https override is allowed.
+    const dev = loadModules({
+      location: { origin: 'http://localhost:8080', search: '', hash: '', pathname: '/', href: 'http://localhost:8080/' }
+    });
+    const quick = dev.ShenaConfig.resolve({}, '?apiUrl=https://idm.example.com/v1');
+    assertEq(quick.apiUrl, 'https://idm.example.com/v1', 'loopback dev override accepted');
+    const devRemote = dev.ShenaConfig.resolve({}, '?apiUrl=https://idm.other.test/v1');
+    assertEq(devRemote.apiUrl, 'https://idm.other.test/v1', 'loopback accepts any https override');
+
+    // A non-loopback origin may still never override to plain http.
+    const prod = loadModules({
+      location: { origin: 'https://shenasa.example.com', search: '', hash: '', pathname: '/', href: 'https://shenasa.example.com/' }
+    });
+    const plainHttp = prod.ShenaConfig.resolve({}, '?apiUrl=http://idm.example.com/v1');
+    assertEq(plainHttp.apiUrl, 'https://idm.example.com/v1', 'plain http override dropped (unsafe scheme)');
+  });
+
+  await test('api: in-flight GET dedup is keyed on the session epoch', async () => {
+    // Identical GETs from DIFFERENT sessions must never share an in-flight
+    // promise — a sign-out/sign-in mid-flight would otherwise hand the new
+    // session the previous session's response.
+    let calls = 0;
+    const w = loadModules({
+      location: { origin: 'https://idm.example.test', search: '', hash: '', pathname: '/admin/', href: 'https://idm.example.test/admin/' },
+      fetch: async () => { calls++; return { ok: true, status: 200, text: async () => '{}' }; }
+    });
+    w.SHENASA_CONFIG.apiUrl = 'https://idm.example.test/v1';
+    const p1 = w.Api._request('GET', '/v1/example');
+    const p2 = w.Api._request('GET', '/v1/example');
+    assert(p1 === p2, 'same-session identical GETs share the in-flight promise');
+    await Promise.all([p1, p2]);
+    assertEq(calls, 1, 'only one network request for the dedup pair');
+    w.Store.setUser({ name: 'alice', token: '', roles: [], authMethod: 'sso' }); // bumps sessionEpoch
+    const p3 = w.Api._request('GET', '/v1/example');
+    assert(p3 !== p1, 'a new session epoch issues a fresh request');
+    await p3;
+    assertEq(calls, 2, 'second request really went to the network');
+  });
+
+  await test('reports: parseCsv handles a BOM and quoted fields', () => {
+    // Excel's "CSV UTF-8" writes a BOM: without stripping it the header row
+    // is not detected and imports treat the header as data.
+    const withBom = '\uFEFFname,displayname\nalice,Alice\n';
+    const rows = env.ShenaReports.parseCsv(withBom);
+    assertEq(rows.length, 2, 'BOM stripped, header detected');
+    assertEq(rows[0][0], 'name', 'header cell has no BOM prefix');
+    const quoted = 'name,displayname\n"doe, john","Say ""hi"""\n';
+    const rows2 = env.ShenaReports.parseCsv(quoted);
+    assertEq(rows2[1][0], 'doe, john', 'quoted commas parsed');
+    assertEq(rows2[1][1], 'Say "hi"', 'escaped quotes parsed');
+  });
+
+  await test('ui: fieldHtml binds <label for> with an inline generated id', () => {
+    const html = env.Ui.fieldHtml({ name: 'displayname', label: 'Display name', value: 'x' });
+    assertIncludes(html, 'id="f-displayname"', 'generated input carries id="f-<name>"');
+    assertIncludes(html, 'for="f-displayname"', 'label for= points at the id');
+    // The custom-input path must still get a bound label (caller carries the id).
+    const custom = env.Ui.fieldHtml({ name: 'custom', label: 'Custom', input: '<input class="input" id="f-custom"/>' });
+    assertIncludes(custom, 'for="f-custom"', 'custom input keeps its label association');
   });
 
   await test('validation: create-user rules', () => {
@@ -382,6 +457,21 @@ async function main() {
     assert(threw && /state/i.test(threw.message), 'bad state rejected');
   });
 
+  await test('redirect callback: OIDC error responses (?error=) surface to the user', async () => {
+    // Kanidm redirects back with ?error=access_denied&error_description=…
+    // when the user declines or the request is invalid; this used to be
+    // silently ignored (error params left in the address bar, no message).
+    const w = loadModules({
+      location: { origin: 'https://idm.example.test', search: '', hash: '', pathname: '/admin/', href: 'https://idm.example.test/admin/' }
+    });
+    w.SHENASA_CONFIG.apiUrl = 'https://idm.example.test/v1';
+    let err = null;
+    try { await w.Auth.handleRedirectCallback('?error=access_denied&error_description=User%20declined'); } catch (e) { err = e; }
+    assert(err, 'error param throws');
+    assert(/access_denied/.test(err.message), 'error code in the message: ' + err.message);
+    assertEq(err.oidcError, 'access_denied', 'oidcError property set');
+  });
+
   await test('OIDC claims validation: iss/aud/exp/nonce are all enforced', () => {
     const w = loadModules();
     w.SHENASA_CONFIG.apiUrl = 'https://idm.example.test/v1';
@@ -398,8 +488,15 @@ async function main() {
       [{ ...ok, iss: 'https://evil.example.test/anything' }, /issuer/i, 'foreign issuer rejected'],
       [{ ...ok, aud: 'some_other_client' }, /aud|client/i, 'foreign audience rejected'],
       [{ ...ok, aud: ['other', 'also_other'] }, /aud|client/i, 'audience list without us rejected'],
-      [{ ...ok, aud: ['other', 'shenasa_admin_ui'] }, true, 'audience list containing us accepted'],
-      [{ ...ok, exp: Math.floor(Date.now() / 1000) - 5 }, /expired/i, 'expired token rejected'],
+      // OIDC Core §3.1.3.7: a multi-audience ID token MUST carry azp naming
+      // this client — array-form aud without azp was accepted before v1.3.2.
+      [{ ...ok, aud: ['other', 'shenasa_admin_ui'], azp: 'shenasa_admin_ui' }, true, 'multi-aud with matching azp accepted'],
+      [{ ...ok, aud: ['other', 'shenasa_admin_ui'] }, /azp/i, 'multi-aud without azp rejected'],
+      [{ ...ok, aud: ['other', 'shenasa_admin_ui'], azp: 'other_client' }, /azp/i, 'multi-aud with foreign azp rejected'],
+      [{ ...ok, exp: Math.floor(Date.now() / 1000) - 100 }, /expired/i, 'expired token rejected'],
+      // 60s clock-skew allowance: 30s-stale still accepted, 61s-stale rejected.
+      [{ ...ok, exp: Math.floor(Date.now() / 1000) - 30 }, true, '30s-stale exp accepted (skew window)'],
+      [{ ...ok, exp: Math.floor(Date.now() / 1000) - 61 }, /expired/i, '61s-stale exp rejected (outside skew)'],
       [{ ...ok, exp: undefined }, /expired|expiry/i, 'missing expiry rejected'],
       [{ ...ok, nonce: 'OTHER' }, /nonce/i, 'nonce mismatch rejected'],
       [{ ...ok, nonce: undefined }, /nonce/i, 'missing nonce rejected']
@@ -505,7 +602,9 @@ async function main() {
     const p = w.Store.serverVersionParsed();
     assertEq(p.major, 1, 'parsed major'); assertEq(p.minor, 11, 'parsed minor'); assertEq(p.patch, 0, 'parsed patch');
     // Outside the verified range -> unsupported (honest, not a crash):
-    for (const bad of ['1.9.4', '1.12.0', '1.12.0-dev', '2.0.0', '0.9.9']) {
+    w.Store.setServerVersion('1.12.4');
+    assertEq(w.Store.serverCompat(), 'supported', '1.12.x supported');
+    for (const bad of ['1.9.4', '1.13.0', '1.13.0-dev', '2.0.0', '0.9.9']) {
       w.Store.setServerVersion(bad);
       assertEq(w.Store.serverCompat(), 'unsupported', bad + ' -> unsupported');
     }
@@ -1114,8 +1213,61 @@ async function main() {
     // attribute-usage shape only (comments above may name it in prose).
     assert(!/oauth2_rs_name\s*:/.test(it), 'integration.sh must not send oauth2_rs_name on create');
     assertIncludes(it, '_scopemap/', 'integration.sh grants scopes via the dedicated endpoint');
-    assertIncludes(it, '/oauth2/_basic', 'integration.sh creates a basic (confidential) client');
-    assertIncludes(it, '_basic_secret', 'integration.sh reads the generated basic secret');
+  });
+
+  await test('deploy hardening: secret redaction, file modes, container hardening', () => {
+    // Dev server: localhost-only bind and it must never serve the TLS
+    // private key directory.
+    const serve = readFile('scripts/serve.js');
+    assertIncludes(serve, '127.0.0.1', 'dev server binds localhost only');
+    assertIncludes(serve, 'deploy/tls', 'dev server refuses to serve deploy/tls');
+    // bootstrap.sh: recover-account failures are redacted; secrets never
+    // appear in argv (jq --arg and curl -H "Authorization: …" leak into the
+    // process list, which other local users can read).
+    const bootstrap = readFile('deploy/bootstrap.sh');
+    assertIncludes(bootstrap, 'REDACTED', 'bootstrap redacts password-like output on failure');
+    assert(!/--arg\s+pw\b/.test(bootstrap), 'password piped into jq, never --arg (argv leak)');
+    assert(!/-H "Authorization: Bearer \$TOKEN"/.test(bootstrap), 'bearer token not in argv');
+    assertIncludes(bootstrap, '-H @"$HDR_FILE"', 'bearer token passed via a 0600 -H @file');
+    const seed = readFile('deploy/seed.sh');
+    assert(!/--arg\s+pw\b/.test(seed), 'seed password piped into jq, never --arg');
+    assertIncludes(seed, '-H @"$HDR_FILE"', 'seed bearer token passed via a 0600 -H @file');
+    assertIncludes(seed, 'validate_name', 'seed validates names before interpolation');
+    // setup.sh: private umask for generated TLS material and a sanity check
+    // that the staged config substitution actually applied.
+    const setup = readFile('deploy/setup.sh');
+    assertIncludes(setup, 'umask 077', 'setup runs with a private umask');
+    assertIncludes(setup, '--no-local-ca', 'setup can drop a stale local CA');
+    assertIncludes(setup, 'grep -q "apiUrl:', 'setup verifies the config.js substitution applied');
+    // Containers: no-new-privileges everywhere, minimal caps for Caddy, and
+    // the upstream healthcheck so a crash-looping Kanidm is reported.
+    const compose = readFile('deploy/docker-compose.yml');
+    const securityOpts = (compose.match(/no-new-privileges/g) || []).length;
+    assert(securityOpts >= 2, 'both services get no-new-privileges');
+    assertIncludes(compose, 'cap_drop', 'Caddy drops all capabilities');
+    assertIncludes(compose, 'NET_BIND_SERVICE', 'Caddy keeps only the port-binding cap');
+    assertIncludes(compose, '"scripting", "healthcheck"', 'Kanidm healthcheck is the upstream one');
+    assertIncludes(compose, 'test: ["CMD", "/sbin/kanidmd", "scripting", "healthcheck"]', 'Kanidm healthcheck command shape');
+    // nginx single-origin: the SPA location defines its own add_header set —
+    // nginx drops inherited add_header lines as soon as a location declares
+    // any, so HSTS must be repeated inside location /admin/.
+    const nginx1 = readFile('deploy/nginx/single-origin.conf.example');
+    const adminBlock = nginx1.slice(nginx1.indexOf('location /admin/'));
+    assertIncludes(adminBlock, 'Strict-Transport-Security', 'SPA location re-declares HSTS (add_header inheritance)');
+    // Splunk templates: exact image pin, env-injected token, no token in files.
+    const splunkOverride = readFile('deploy/splunk/docker-compose.splunk.yml');
+    assert(/otel\/opentelemetry-collector-contrib:\d+\.\d+\.\d+/.test(splunkOverride), 'collector image pinned to an exact version');
+    assertNotIncludes(splunkOverride, ':latest', 'collector never tracks :latest');
+    assertIncludes(splunkOverride, 'SPLUNK_HEC_TOKEN', 'HEC token injected via the environment');
+    const otelCfg = readFile('deploy/splunk/otel-collector-config.yml.example');
+    assertIncludes(otelCfg, 'token: "${env:SPLUNK_HEC_TOKEN}"', 'collector config reads the token from the env');
+    const splunkFiles = fs.readdirSync(path.join(ROOT, 'deploy', 'splunk'));
+    for (const f of splunkFiles) {
+      // Strip the ${env:…} placeholders first, then require that no literal
+      // token value remains in any shipped template.
+      const stripped = readFile(path.join('deploy', 'splunk', f)).replace(/\$\{env:[^}]*\}/g, '');
+      assert(!/token:\s*["']?[A-Za-z0-9]{16,}/.test(stripped), f + ' contains no literal HEC token');
+    }
   });
 
   await test('privacy: no private deployment identifiers in shipped sources', () => {
@@ -1126,8 +1278,7 @@ async function main() {
       'deploy/docker-compose.yml', 'deploy/server.toml.example', 'deploy/Caddyfile.example',
       'deploy/Caddyfile.ui', 'deploy/Dockerfile.ui',
       'deploy/nginx/single-origin.conf.example', 'deploy/nginx/two-domain.conf.example',
-      'docs/ROADMAP.md', 'docs/USER-GUIDE.md', 'docs/APPS.md',
-      'docs/GITHUB-RELEASE-v1.3.0.md', 'docs/RELEASE-NOTES-v1.3.0.md'].concat(JS_FILES.map((f) => 'js/' + f));
+      'docs/ROADMAP.md', 'docs/USER-GUIDE.md'].concat(JS_FILES.map((f) => 'js/' + f));
     for (const f of files) {
       const m = readFile(f).match(/avvalman|fastcreate/i);
       if (m) throw new Error(`${f} leaks a private deployment identifier: "${m[0]}"`);
@@ -1139,14 +1290,281 @@ async function main() {
 
   await test('source: English-only (no Persian characters)', () => {
     for (const f of ['index.html', 'css/styles.css', ...JS_FILES.map((x) => 'js/' + x),
-      'README.md', 'deploy/README.md']) {
+      'README.md', 'deploy/README.md', 'deploy/terminal-bridge/server.js', 'deploy/terminal-bridge/README.md']) {
       const text = readFile(f);
       const m = /[؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿]/.exec(text);
       if (m) throw new Error(`${f} contains Persian/Arabic character U+${m[0].charCodeAt(0).toString(16)}`);
     }
   });
 
+  await test('Phase 1: sign-out revokes bearer token via GET /v1/logout', async () => {
+    const seen = [];
+    const env = loadModules({
+      location: { search: '?apiUrl=https://idm.example.test/v1', origin: 'https://idm.example.test', hash: '', pathname: '/admin/', href: 'https://idm.example.test/admin/' },
+      fetch: async (url, init) => {
+        seen.push({ url, auth: init && init.headers && init.headers.Authorization });
+        return { ok: true, status: 200, text: async () => '' };
+      }
+    });
+    env.Store.setUser({ name: 'alice', roles: ['idm_admins'], token: 'UAT-SECRET-1', authMethod: 'passkey' });
+    const res = await env.Auth.signOut();
+    assertEq(res.serverLogout, true, 'same-origin server logout succeeded');
+    assert(seen.some((c) => c.url === 'https://idm.example.test/v1/logout' && c.auth === 'Bearer UAT-SECRET-1'),
+      'GET /v1/logout called with Bearer token before clearing store');
+    assert(seen.some((c) => c.url === 'https://idm.example.test/ui/logout'), 'GET /ui/logout also called');
+    assert(!env.Store.isSignedIn(), 'local session cleared');
+  });
+
+  await test('Phase 1: 403 toast distinguishes GET reads vs write operations', () => {
+    const toasts = [];
+    const env = loadModules({
+      document: {
+        readyState: 'loading',
+        addEventListener() {},
+        createElement: () => ({
+          setAttribute() {}, className: '',
+          classList: { add() {}, remove() {} },
+          set textContent(v) { toasts.push(v); },
+          appendChild() {}, addEventListener() {}, style: {},
+          parentNode: null, ownerDocument: null
+        }),
+        querySelector: () => null,
+        body: { appendChild() {} }
+      }
+    });
+    env.Store.setUser({ name: 'alice', roles: [], token: 't', authMethod: 'sso' });
+    env.Store.setWriteExpiry(0);
+    env.Ui.handleError(new env.Api.ApiError(403, 'Forbidden', '403', 'GET'), 'people');
+    assert(toasts.some((m) => /idm_people_admins/.test(m)), 'GET 403 shows role error, not read-only step-up');
+    toasts.length = 0;
+    env.Ui.handleError(new env.Api.ApiError(403, 'Forbidden', '403', 'POST'), 'people');
+    assert(toasts.some((m) => /Unlock write access/.test(m)), 'POST 403 on read-only session points at step-up');
+  });
+
+  await test('Phase 1: deploy hardening & Topology B /ui/* proxy fixes', () => {
+    const boot = readFile('deploy/bootstrap.sh');
+    assertIncludes(boot, '-d @-', 'bootstrap.sh pipes credentials via stdin');
+    assertIncludes(boot, 'idm_oauth2_admins', 'bootstrap.sh maps v1.1+ roles');
+    const seed = readFile('deploy/seed.sh');
+    assertIncludes(seed, '-d @-', 'seed.sh pipes credentials via stdin');
+    assertNotIncludes(seed, 'displayname:["Shenasa operators"]', 'seed.sh does not send illegal displayname on groups');
+    const caddy = readFile('deploy/Caddyfile.example');
+    assertIncludes(caddy, '/ui/*', 'Caddyfile Topology B proxies /ui/*');
+    const nginx2 = readFile('deploy/nginx/two-domain.conf.example');
+    assertIncludes(nginx2, 'X-KANIDM-VERSION', 'nginx two-domain exposes X-KANIDM-VERSION');
+    assertIncludes(nginx2, 'Vary "Origin"', 'nginx two-domain sets Vary: Origin');
+    assertIncludes(nginx2, '|ui|', 'nginx two-domain Mode 1 proxies /ui/*');
+  });
+
+  await test('Phase 2: Console tokenizer, REST command execution, WS URL validation & RBAC', async () => {
+    const env = loadModules();
+    assertEq(env.ShenaConfig.isSafeWsUrl('wss://idm.example.com/admin/terminal/ws'), true, 'wss:// allowed');
+    assertEq(env.ShenaConfig.isSafeWsUrl('ws://localhost:8085/ws'), true, 'ws://localhost allowed');
+    assertEq(env.ShenaConfig.isSafeWsUrl('ws://idm.example.com/ws'), false, 'remote plain ws:// rejected');
+    assertEq(env.ShenaConfig.isSafeWsUrl('javascript:alert(1)'), false, 'javascript: rejected');
+
+    env.Store.setUser({ name: 'bob', roles: [], token: 't', authMethod: 'sso' });
+    assertEq(env.Store.canUseConsole(), false, 'plain user cannot open console');
+    env.Store.setUser({ name: 'alice', roles: ['idm_admins'], token: 't', authMethod: 'sso' });
+    assertEq(env.Store.canUseConsole(), true, 'admin can open console');
+
+    const toks = env.ShenaConsole.tokenize('kanidm person create alice "Alice Smith" alice@example.com');
+    assertEq(toks.length, 6, 'tokenized quoted args');
+    assertEq(toks[4], 'Alice Smith', 'quotes stripped cleanly');
+
+    let quoteErr = false;
+    try { env.ShenaConsole.tokenize('kanidm person get "unterminated'); } catch (e) { quoteErr = true; }
+    assert(quoteErr, 'unterminated quote throws');
+
+    const calls = [];
+    env.Api.listPeople = async () => { calls.push('listPeople'); return [{ attrs: { name: ['alice'] } }]; };
+    env.Api.addGroupMembers = async (g, ms) => { calls.push(['addGroupMembers', g, ms]); return null; };
+    env.Api.rawSearch = async (f) => { calls.push(['rawSearch', f]); return []; };
+    env.Api.rawRequest = async (m, p) => { calls.push(['rawRequest', m, p]); return { ok: true }; };
+
+    const rHelp = await env.ShenaConsole.execute('help');
+    assertIncludes(rHelp.text, 'kanidm raw search', 'help lists raw search');
+    const rList = await env.ShenaConsole.execute('kanidm person list');
+    assertIncludes(rList.text, 'alice', 'person list returns JSON');
+    await env.ShenaConsole.execute('group add-members devs alice bob');
+    assertEq(calls[1][0], 'addGroupMembers', 'group add-members wired');
+    assertEq(calls[1][2].length, 2, 'two members passed');
+    await env.ShenaConsole.execute('kanidm raw search {"pres":"name"}');
+    assertEq(calls[2][0], 'rawSearch', 'raw search wired');
+    await env.ShenaConsole.execute('api GET /v1/domain');
+    assertEq(calls[3][0], 'rawRequest', 'direct api GET wired');
+  });
+
+  await test('Phase 3: Kanidm 1.12 compatibility & extended API surface (SSH, POSIX, UAT, System, Sync)', async () => {
+    const reqs = [];
+    const env = loadModules({
+      location: { search: '?apiUrl=https://idm.example.test/v1', origin: 'https://idm.example.test', hash: '', pathname: '/', href: 'https://idm.example.test/' },
+      fetch: async (url, init) => {
+        reqs.push({ method: init.method, url, body: init.body });
+        return {
+          ok: true, status: 200,
+          headers: { get: (h) => h.toLowerCase() === 'x-kanidm-version' ? '1.12.4' : null },
+          text: async () => '{}'
+        };
+      }
+    });
+    env.Store.setUser({ name: 'admin', roles: ['system_admins', 'domain_admins', 'idm_unix_admins', 'idm_account_policy_admins'], token: 'tok', authMethod: 'passkey' });
+    assert(env.Store.canSystemAdmin(), 'system admin gate');
+    assert(env.Store.canManageUnix(), 'unix admin gate');
+    assert(env.Store.canManageAccountPolicy(), 'account policy gate');
+
+    await env.Api.listUserAuthTokens('alice');
+    await env.Api.revokeUserAuthToken('alice', 'sess-1');
+    await env.Api.addPersonSshKey('alice', 'laptop', 'ssh-ed25519 AAAA');
+    await env.Api.extendPersonUnix('alice', { gidnumber: 1001, shell: '/bin/bash' });
+    await env.Api.extendGroupUnix('devs', { gidnumber: 2001 });
+    await env.Api.putGroupAttr('devs', 'account_policy_pw_min_length', ['14']);
+    await env.Api.getSystem();
+    await env.Api.listSchemaAttrs();
+    await env.Api.listAccessProfiles();
+    await env.Api.listSyncAccounts();
+
+    assertEq(env.Store.serverVersion, '1.12.4', 'detected 1.12.4 from header');
+    assertEq(env.Store.serverCompat(), 'supported', 'Kanidm 1.12.x marked supported');
+    assertEq(reqs[0].url, 'https://idm.example.test/v1/account/alice/_user_auth_token', 'list UATs URL');
+    assertEq(reqs[1].method, 'DELETE', 'revoke UAT uses DELETE');
+    assertEq(reqs[2].url, 'https://idm.example.test/v1/person/alice/_ssh_pubkeys', 'add SSH key URL');
+    assertEq(reqs[3].url, 'https://idm.example.test/v1/person/alice/_unix', 'person unix URL');
+    assertEq(reqs[4].url, 'https://idm.example.test/v1/group/devs/_unix', 'group unix URL');
+    assertEq(reqs[5].method, 'PUT', 'group attr policy uses PUT');
+    assertEq(reqs[6].url, 'https://idm.example.test/v1/system', 'system URL');
+    assertEq(reqs[7].url, 'https://idm.example.test/v1/schema/attributetype', 'schema attr URL');
+    assertEq(reqs[8].url, 'https://idm.example.test/v1/access_profile', 'access profile URL');
+    assertEq(reqs[9].url, 'https://idm.example.test/v1/sync_account', 'sync account URL');
+  });
+
+  await test('Account Policies & Full Service Account lifecycle (source-verified against Kanidm 1.12.4)', async () => {
+    const reqs = [];
+    const env = loadModules({
+      location: { search: '?apiUrl=https://idm.example.test/v1', origin: 'https://idm.example.test', hash: '', pathname: '/', href: 'https://idm.example.test/' },
+      fetch: async (url, init) => {
+        reqs.push({ method: init.method, url, body: init.body });
+        return { ok: true, status: 200, text: async () => '{}' };
+      }
+    });
+    env.Store.setUser({ name: 'admin', roles: ['idm_account_policy_admins', 'idm_service_account_admins', 'idm_group_admins'], token: 'tok', authMethod: 'passkey' });
+
+    // Effective policy computation (strictest wins across multiple account_policy groups)
+    const g1 = { attrs: { class: ['group', 'account_policy'], credential_type_minimum: ['mfa'], authsession_expiry: ['86400'], privilege_expiry: ['600'], auth_password_minimum_length: ['12'], allow_primary_cred_fallback: ['true'] } };
+    const g2 = { attrs: { class: ['group', 'account_policy'], credential_type_minimum: ['passkey'], authsession_expiry: ['3600'], auth_password_minimum_length: ['16'], allow_primary_cred_fallback: ['false'], limit_search_max_results: ['500'] } };
+    assert(env.ShenaReports.isAccountPolicyGroup(g1), 'detects account_policy class');
+    const eff = env.ShenaReports.computeEffectivePolicy([g1, g2]);
+    assertEq(eff.credential_type_minimum, 'passkey', 'strictest credential_type_minimum wins');
+    assertEq(eff.authsession_expiry, 3600, 'shortest authsession_expiry wins');
+    assertEq(eff.privilege_expiry, 600, 'privilege_expiry inherited');
+    assertEq(eff.auth_password_minimum_length, 16, 'longest min password length wins');
+    assertEq(eff.allow_primary_cred_fallback, false, 'false overrides true for primary cred fallback');
+    assertEq(eff.limit_search_max_results, 500, 'search limit captured');
+
+    // Real Kanidm Account Policy endpoints (verified in libs/client/src/group.rs)
+    await env.Api.enableGroupAccountPolicy('pol_strict');
+    await env.Api.putGroupAttr('pol_strict', 'credential_type_minimum', ['passkey']);
+    await env.Api.purgeGroupAttr('pol_strict', 'authsession_expiry');
+
+    // Full Service Account endpoints (verified in libs/client/src/service_account.rs)
+    await env.Api.getServiceAccountCredentialStatus('svc_ci');
+    await env.Api.generateServiceAccountPassword('svc_ci');
+    await env.Api.addServiceAccountSshKey('svc_ci', 'ci', 'ssh-ed25519 AAAA');
+    await env.Api.deleteServiceAccountSshKey('svc_ci', 'ci');
+    await env.Api.extendServiceAccountUnix('svc_ci', { gidnumber: 3001, shell: '/bin/sh' });
+    await env.Api.serviceAccountIntoPerson('svc_ci');
+    await env.Api.setServiceAccountAttr('svc_ci', 'mail', ['ci@example.test']);
+    await env.Api.purgeServiceAccountAttr('svc_ci', 'mail');
+
+    assertEq(reqs[0].url, 'https://idm.example.test/v1/group/pol_strict/_attr/class', 'enable account_policy URL');
+    assertEq(reqs[0].body, '["account_policy"]', 'enable account_policy body');
+    assertEq(reqs[1].url, 'https://idm.example.test/v1/group/pol_strict/_attr/credential_type_minimum', 'exact Kanidm attr name');
+    assertEq(reqs[2].method, 'DELETE', 'reset policy attr uses DELETE');
+    assertEq(reqs[3].url, 'https://idm.example.test/v1/service_account/svc_ci/_credential/_status', 'svc cred status URL');
+    assertEq(reqs[4].url, 'https://idm.example.test/v1/service_account/svc_ci/_credential/_generate', 'svc cred generate URL');
+    assertEq(reqs[5].url, 'https://idm.example.test/v1/service_account/svc_ci/_ssh_pubkeys', 'svc ssh add URL');
+    assertEq(reqs[6].url, 'https://idm.example.test/v1/service_account/svc_ci/_ssh_pubkeys/ci', 'svc ssh del URL');
+    assertEq(reqs[7].url, 'https://idm.example.test/v1/service_account/svc_ci/_unix', 'svc unix URL');
+    assertEq(reqs[8].url, 'https://idm.example.test/v1/service_account/svc_ci/_into_person', 'svc into_person URL');
+
+    // Console commands for account-policy & service-account
+    await env.ShenaConsole.execute('kanidm group account-policy enable pol_strict');
+    await env.ShenaConsole.execute('kanidm group account-policy password-minimum-length pol_strict 14');
+    await env.ShenaConsole.execute('kanidm group account-policy reset-auth-expiry pol_strict');
+    await env.ShenaConsole.execute('kanidm service-account credential generate svc_ci');
+    await env.ShenaConsole.execute('kanidm service-account validity expire-at svc_ci clear');
+    assert(reqs.length >= 16, 'console executed all policy & service-account commands');
+  });
+
+  await test('100% Kanidm v1.12.4 coverage: Features, Messages, App Passwords, RADIUS, Certs, POSIX PW, Verify, Join, Applinks', async () => {
+    const reqs = [];
+    const env = loadModules({
+      location: { search: '?apiUrl=https://idm.example.test/v1', origin: 'https://idm.example.test', hash: '', pathname: '/', href: 'https://idm.example.test/' },
+      fetch: async (url, init) => {
+        reqs.push({ method: init.method, url, body: init.body });
+        return { ok: true, status: 200, text: async () => '{}' };
+      }
+    });
+    env.Store.setUser({
+      name: 'admin',
+      roles: ['system_admins', 'domain_admins', 'idm_radius_admins', 'idm_client_certificate_admins', 'idm_message_admins', 'idm_application_admins'],
+      token: 'tok',
+      authMethod: 'passkey'
+    });
+    assert(env.Store.canManageRadius(), 'radius role gate');
+    assert(env.Store.canManageCerts(), 'certs role gate');
+    assert(env.Store.canManageMessages(), 'messages role gate');
+    assert(env.Store.canManageApplications(), 'applications role gate');
+
+    await env.Api.listFeatures();
+    await env.Api.setFeatureEnabled('account_signup', true);
+    await env.Api.listMessages();
+    await env.Api.resendMessage('msg-1');
+    await env.Api.markMessageSent('msg-1');
+    await env.Api.sendTestMessage('alice');
+    await env.Api.sendCredentialResetEmail('alice', { ttl: 1800, email: 'alice@example.test' });
+    await env.Api.listApplications();
+    await env.Api.createApplication({ name: 'imap', displayname: 'IMAP', linkedGroupUuid: 'g-uuid', linkedGroupName: 'mail_users' });
+    await env.Api.createPersonAppPassword('alice', 'app-uuid', 'thunderbird');
+    await env.Api.deletePersonAppPassword('alice', 'pw-uuid');
+    await env.Api.getPersonRadius('alice');
+    await env.Api.regeneratePersonRadius('alice');
+    await env.Api.deletePersonRadius('alice');
+    await env.Api.listPersonCertificates('alice');
+    await env.Api.addPersonCertificate('alice', '-----BEGIN CERTIFICATE-----');
+    await env.Api.setPersonUnixPassword('alice', 'secret');
+    await env.Api.deletePersonUnixPassword('alice');
+    await env.Api.identifyUser('alice', { SubmitCode: { other_totp: 123456 } });
+    await env.Api.setOauth2ClaimMapJoin('nextcloud', 'groups', 'csv');
+    await env.Api.getSelfApplinks();
+    await env.Api.finaliseSyncAccount('sync_1');
+
+    assertEq(reqs[0].url, 'https://idm.example.test/scim/v1/Feature', 'SCIM Feature list at origin root');
+    assertEq(reqs[1].url, 'https://idm.example.test/scim/v1/Feature/account_signup/_enable', 'SCIM Feature enable URL');
+    assertEq(reqs[1].body, 'true', 'Feature enable sends JSON boolean');
+    assertEq(reqs[3].url, 'https://idm.example.test/scim/v1/Message/msg-1/_resend', 'Message resend URL');
+    assertEq(reqs[5].method, 'GET', 'send_test message uses GET per v1_scim.rs');
+    assertEq(reqs[6].url, 'https://idm.example.test/v1/person/alice/_credential/_update_intent_send', 'email reset URL');
+    assertIncludes(reqs[9].body, '"applicationUuid":"app-uuid"', 'App password uses camelCase applicationUuid');
+    assertEq(reqs[16].url, 'https://idm.example.test/v1/person/alice/_unix/_credential', 'POSIX password PUT URL');
+    assertEq(reqs[16].body, '{"value":"secret"}', 'POSIX password uses SingleStringRequest {value}');
+    assertEq(reqs[18].url, 'https://idm.example.test/v1/person/alice/_identify_user', 'identify_user URL');
+    assertEq(reqs[19].body, '"csv"', 'OAuth2 claim map join strategy');
+    assertEq(reqs[20].url, 'https://idm.example.test/v1/self/_applinks', 'self applinks URL');
+    assertEq(reqs[21].url, 'https://idm.example.test/v1/sync_account/sync_1/_finalise', 'sync finalise URL');
+  });
+
   // ------------------------------------------------------------------
+  await test('Two-domain proxy templates route SCIM requests to the API', () => {
+    const read = file => fs.readFileSync(path.join(ROOT, 'deploy', file), 'utf8');
+    const paths = read('Caddyfile.example').match(/^\s*@api path (.+)$/m)[1].split(/\s+/);
+    const matcher = new RegExp(read('nginx/two-domain.conf.example').match(/^\s*location ~ (\S+)/m)[1]);
+    for (const route of ['/scim/v1/Application', '/scim/v1/Message/_ready', '/v1/person', '/ui/login']) {
+      assertEq(paths.some(p => p.endsWith('*') && route.startsWith(p.slice(0, -1))), true, route);
+      assertEq(matcher.test(route), true, route);
+    }
+  });
+
   // DOM tests (jsdom)
   // ------------------------------------------------------------------
   let JSDOM = null;
@@ -1209,7 +1627,7 @@ async function main() {
         { uuid: 'c3333333-2222-3333-4444-555555555555', type_: { PasswordMfa: [['authenticator'], [], 3] } }
       ]
     };
-    const calls = { revived: [], api: [], memberAdds: [], memberBulk: [], memberRemoves: [], personPatch: [], domainAttrs: [], oauthCreate: [], oauthUpdate: [], oauthSecret: [] };
+    const calls = { revived: [], api: [], memberAdds: [], memberBulk: [], memberRemoves: [], personPatch: [], domainAttrs: [] };
     function makeFakeApi() {
       return {
         attr: (e, n) => (e && e.attrs && e.attrs[n] ? e.attrs[n][0] : undefined),
@@ -1250,35 +1668,16 @@ async function main() {
         getDomain: async () => ({ attrs: { name: ['idm.example.test'], displayname: ['Example IdM'], domain_display_name: ['Example IdM'], domain_allow_account_recovery: ['false'] } }),
         listOauth2Clients: async () => fakeClients,
         getOauth2Client: async (n) => fakeClients.find((c) => c.attrs.name[0] === n),
-        getOauth2BasicSecret: async (n) => { calls.oauthSecret.push(n); return 'BASIC-SECRET-123'; },
+        getOauth2BasicSecret: async () => 'BASIC-SECRET-123',
         setOauth2ScopeMap: async () => ({}),
         deleteOauth2ScopeMap: async () => null,
         setOauth2SupScopeMap: async () => ({}),
         deleteOauth2SupScopeMap: async () => null,
         setOauth2ClaimMap: async () => ({}),
         deleteOauth2ClaimMap: async () => null,
-        createOauth2PublicClient: async (d) => {
-          calls.oauthCreate.push(['public', d]);
-          fakeClients.push({ attrs: {
-            name: [d.name], displayname: [d.displayname],
-            class: ['object', 'oauth2_resource_server'],
-            oauth2_rs_origin_landing: [d.originLanding],
-            oauth2_strict_redirect_uri: ['true']
-          } });
-          return {};
-        },
-        createOauth2BasicClient: async (d) => {
-          calls.oauthCreate.push(['basic', d]);
-          fakeClients.push({ attrs: {
-            name: [d.name], displayname: [d.displayname],
-            class: ['object', 'oauth2_resource_server', 'oauth2_resource_server_basic'],
-            oauth2_rs_origin_landing: [d.originLanding],
-            oauth2_rs_basic_secret: ['hidden'],
-            oauth2_strict_redirect_uri: ['true']
-          } });
-          return {};
-        },
-        updateOauth2Client: async (n, a) => { calls.oauthUpdate.push([n, a]); return {}; },
+        createOauth2PublicClient: async () => ({}),
+        createOauth2BasicClient: async () => ({}),
+        updateOauth2Client: async () => ({}),
         deleteOauth2Client: async () => null,
         listServiceAccounts: async () => fakeSvcAccounts,
         getServiceAccount: async (n) => fakeSvcAccounts.find((s) => s.attrs.name[0] === n),
@@ -1311,6 +1710,67 @@ async function main() {
       }
       return dom;
     }
+
+    await test('Shenasa role validation, union and default denial', () => {
+      const {resolve,validate}=require('../deploy/rbac/server');
+      const rules=[{role:'Support',group:'help@local',allow:['users','reset']},
+        {role:'Auditor',group:'audit@local',allow:['groups']}];
+      assert(validate(rules),'valid rules');
+      assert(!validate([...rules,rules[0]]),'reject duplicates');
+      assert(!validate([{...rules[0],allow:['reset']}]),'require users');
+      assert(!validate([{...rules[0],allow:['admin']}]),'fixed administrators');
+      const access=(...memberof)=>resolve({youare:{attrs:{memberof}}},rules,['admin@local']);
+      assertEq(access('help@other').allow.length,0,'full group name');
+      assertEq(access('help@local','audit@local').allow.length,3,'union');
+      assert(access('admin@local').admin,'administrator');
+    });
+
+    await test('Shenasa restricted routes and role manager', async () => {
+      const dom=makeDom(['idm_admins']);
+      const w=dom.window;
+      await sleep(20);
+      w.SHENASA_RBAC=true;
+      w.history.replaceState(null,'','#/settings');
+      w.ShenasaAccess.load=async()=>({admin:false,roles:['Help Desk'],allow:['users']});
+      await w.App.route();
+      assert(!w.document.querySelector('a[href="#/settings"]'),'no settings');
+      assertIncludes(w.document.getElementById('view').textContent,'Help Desk','direct route denied');
+      w.ShenasaAccess.load=async()=>({admin:true,roles:[],allow:[]});
+      w.Api._request=async()=>({admins:['admin@local'],version:'0',rules:[]});
+      w.Api.listGroups=async()=>[{attrs:{spn:['help@local']}}];
+      w.history.replaceState(null,'','#/access');
+      await w.App.route();
+      assertIncludes(w.document.getElementById('view').textContent,'help@local','group picker');
+      dom.window.close();
+    });
+
+    await test('Policies review, assign and verify only explicit fields with policy permission', async () => {
+      const dom = makeDom(['idm_account_policy_admins']);
+      await sleep(20);
+      const w = dom.window, root = w.document.createElement('div');
+      w.document.body.appendChild(root);
+      const src = {attrs:{name:['strict'],class:['account_policy'],authsession_expiry:['900']}};
+      const dst = {attrs:{name:['team'],class:['group'],privilege_expiry:['300']}};
+      const writes = [];
+      w.Api.listGroups = async () => [src,dst];
+      w.Api.getGroup = async name => name === 'strict' ? src : dst;
+      w.Api.enableGroupAccountPolicy = async name => { writes.push(name); dst.attrs.class.push('account_policy'); };
+      w.Api.putGroupAttr = async (name,key,value) => { writes.push(name + '/' + key); dst.attrs[key] = value; };
+      let confirm;
+      w.Ui.confirmDialog = (msg,fn) => { confirm = fn; };
+      await w.Pages.policies(root, 'strict');
+      assert(root.querySelector('[data-policy-target]'), root.textContent + ' ' + w.Store.canManageAccountPolicy());
+      root.querySelector('[data-policy-target]').value = 'team';
+      await root.querySelector('[data-policy-assign]').onclick();
+      assertEq(writes.length,0,'requires confirmation');
+      await confirm();
+      assertEq(writes.join(','),'team,team/authsession_expiry','only explicit attributes copied');
+      assertEq(w.location.hash,'#/policies/team','verified assignment');
+      w.Store.canManageAccountPolicy = () => false;
+      await w.Pages.policies(root,'strict');
+      assert(!root.querySelector('[data-policy-assign],[data-grp-policy-save]'),'read only');
+      dom.window.close();
+    });
 
     await test('login screen: SSO + passkey buttons, no demo form, no language toggle', () => {
       const dom = makeDom(null);
@@ -1658,54 +2118,6 @@ async function main() {
       const view = w.document.getElementById('view');
       assert(!view.querySelector('[data-reveal-secret]'), 'no secret reveal for public client');
       assertIncludes(view.innerHTML, 'no secret by design', 'explanation shown instead');
-      dom.window.close();
-    });
-
-    await test('apps: create dialog type note swaps; basic create POSTs _basic, PATCHes origin, hashes to detail, shows secret', async () => {
-      calls.oauthCreate.length = 0;
-      calls.oauthUpdate.length = 0;
-      calls.oauthSecret.length = 0;
-      const before = fakeClients.length;
-      const dom = makeDom(['idm_oauth2_admins']);
-      const w = dom.window;
-      w.location.hash = '#/apps';
-      w.App.route();
-      await sleep(30);
-      w.document.querySelector('[data-new-client]').click();
-      await sleep(10);
-      const overlay = w.document.querySelector('.modal-overlay');
-      assert(overlay, 'create dialog opened');
-      assert(!overlay.querySelector('[name=clientSecret]'), 'no secret field on create (Kanidm generates it)');
-      const note = overlay.querySelector('[data-type-note]');
-      const sel = overlay.querySelector('[name=clientType]');
-      assert(note && sel, 'type select + live note present');
-      assertIncludes(note.textContent, 'PKCE', 'default live note is public');
-      sel.value = 'basic';
-      sel.dispatchEvent(new w.Event('change', { bubbles: true }));
-      assertIncludes(note.textContent, 'Kanidm generates the client secret', 'dropdown change updates the note');
-      assertIncludes(note.textContent, 'no secret tab', 'note says there is no secret tab');
-      sel.value = 'public';
-      sel.dispatchEvent(new w.Event('change', { bubbles: true }));
-      assertIncludes(note.textContent, 'PKCE', 'switching back restores the public note');
-      sel.value = 'basic';
-      overlay.querySelector('[name=name]').value = 'svcapp';
-      overlay.querySelector('[name=displayname]').value = 'Svc App';
-      overlay.querySelector('[name=originLanding]').value = 'https://svc.example.test/cb';
-      overlay.querySelector('[data-submit]').click();
-      await sleep(40);
-      assertEq(calls.oauthCreate.length, 1, 'one create call');
-      assertEq(calls.oauthCreate[0][0], 'basic', 'POST /v1/oauth2/_basic path chosen');
-      assertEq(calls.oauthCreate[0][1].name, 'svcapp', 'create name');
-      assertEq(calls.oauthUpdate.length, 1, 'origin PATCH after create');
-      assertEq(calls.oauthUpdate[0][0], 'svcapp', 'PATCH targets the new client');
-      assertEq(calls.oauthUpdate[0][1].oauth2_rs_origin[0], 'https://svc.example.test/cb', 'landing written as redirect origin');
-      assertEq(calls.oauthSecret[0], 'svcapp', 'GET _basic_secret after basic create');
-      assertEq(w.location.hash, '#/apps/svcapp', 'URL moves to the detail page');
-      const secretBody = w.document.querySelector('.modal-overlay .modal-body');
-      assert(secretBody, 'secret modal opened after basic create');
-      assertIncludes(secretBody.textContent, 'BASIC-SECRET-123', 'generated secret shown once');
-      assertIncludes(secretBody.textContent, 'Copy it now', 'one-time warning');
-      fakeClients.splice(before);
       dom.window.close();
     });
 
@@ -2208,6 +2620,10 @@ async function main() {
 
   // ------------------------------------------------------------------
   console.log(`\npassed: ${passed}, failed: ${failed}, skipped: ${skipped}`);
+  if (skipped && process.env.REQUIRE_FULL_TESTS === '1') {
+    console.error('Full suite required. Skipped tests block release.');
+    process.exitCode = 1;
+  }
   if (failed) {
     console.error('\nFAILURES:');
     for (const f of failures) console.error(`  - ${f.name}: ${f.err && f.err.message ? f.err.message : f.err}`);

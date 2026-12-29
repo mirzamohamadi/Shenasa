@@ -25,7 +25,7 @@
 
 (spa_csp) {
 	# SPA Content-Security-Policy: self-hosted scripts only.
-	header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 }
 
 # ---------------------------------------------------------------------------
@@ -84,8 +84,10 @@ https://SHENASA_UI_DOMAIN {
 	import security_headers
 	import spa_csp
 
-	# Same-origin proxy for the API/OAuth paths (avoids CORS entirely).
-	@api path /v1/* /oauth2/* /_session/* /.well-known/*
+	# Same-origin proxy for the API/OAuth/UI paths (avoids CORS entirely).
+	# /ui/* is required for OIDC authorise (/ui/oauth2), logout (/ui/logout),
+	# credential updates (/ui/update_credentials) and self-recovery (/ui/recover).
+	@api path /v1/* /scim/v1/* /oauth2/* /ui/* /_session/* /.well-known/*
 	handle @api {
 		reverse_proxy kanidm:8443 {
 			transport http {

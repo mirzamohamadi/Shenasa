@@ -20,10 +20,11 @@
 (function (global) {
   'use strict';
 
-  function ApiError(status, message, code) {
+  function ApiError(status, message, code, method) {
     this.status = status;
     this.message = message;
     this.code = code != null ? String(code) : String(status);
+    if (method) this.method = String(method).toUpperCase();
     if (Error.captureStackTrace) Error.captureStackTrace(this, ApiError);
   }
   ApiError.prototype = Object.create(Error.prototype);
@@ -51,7 +52,12 @@
     _request: function (method, path, body, bearer) {
       var dedup = method === 'GET' && bearer === undefined;
       if (dedup) {
-        var key = this._url(path);
+        // Key on the session epoch too: identical GETs from DIFFERENT
+        // sessions must never share an in-flight promise — a sign-out/
+        // sign-in mid-flight would otherwise hand the new session the
+        // previous session's response.
+        var key = this._url(path) + '@' +
+          (global.Store ? global.Store.sessionEpoch : 0);
         var pending = _inflightGets[key];
         if (pending) return pending;
         var p = this._doRequest(method, path, body, bearer);
@@ -82,7 +88,7 @@
         res = await global.fetch(this._url(path), init);
       } catch (e) {
         throw new ApiError(0, 'Network error contacting ' + this._url(path) +
-          ': ' + (e && e.message ? e.message : e), '0');
+          ': ' + (e && e.message ? e.message : e), '0', method);
       }
       // X-KANIDM-VERSION is injected into every response by the server's
       // global version middleware (1.10 and 1.11) — feed it to the Store
@@ -95,7 +101,7 @@
           global.Store.setServerVersion(kv);
         }
       } catch (e) { /* header not readable (CORS expose) — fine */ }
-      if (res.status === 401) throw new ApiError(401, 'session expired', '401');
+      if (res.status === 401) throw new ApiError(401, 'session expired', '401', method);
       if (res.status === 204) return null;
       var text = '';
       try { text = await res.text(); } catch (e) { /* ignore */ }
@@ -104,7 +110,7 @@
       if (!res.ok) {
         var msg = (json && (json.message || json.error || json.detail)) ||
           res.statusText || ('HTTP ' + res.status);
-        throw new ApiError(res.status, msg, String(res.status));
+        throw new ApiError(res.status, msg, String(res.status), method);
       }
       return json;
     },
@@ -250,10 +256,10 @@
       };
     },
 
-    analytics: async function () {
-      var results = await Promise.all([Api.listPeople(), Api.listGroups()]);
-      var people = results[0] || [];
-      var groups = results[1] || [];
+    // ---- Derived statistics (computed client-side from real data) ------
+    computeAnalytics: function (people, groups) {
+      people = people || [];
+      groups = groups || [];
       var perGroup = [];
       for (var i = 0; i < groups.length; i++) {
         var g = groups[i];
@@ -274,6 +280,11 @@
         totalUsers: people.length,
         passkeyAdoption: people.length ? Math.round((withPasskey / people.length) * 100) : 0
       };
+    },
+
+    analytics: async function () {
+      var results = await Promise.all([Api.listPeople(), Api.listGroups()]);
+      return Api.computeAnalytics(results[0] || [], results[1] || []);
     },
 
     // Returns true if the account is inside its validity window.
@@ -312,6 +323,12 @@
         return self.youare;
       }
       return self;
+    },
+
+    // GET /v1/logout revokes the current bearer UAT on the server
+    // (verified in server/core/src/https/v1.rs:201).
+    logoutToken: function (token) {
+      return Api._request('GET', '/logout', undefined, token);
     },
 
     // GET /v1/self/_uat -> UserAuthToken of the CURRENT session
@@ -430,6 +447,28 @@
     deleteApiToken: function (id, tokenId) {
       return Api._request('DELETE', '/service_account/' + enc(id) + '/_api_token/' + enc(tokenId));
     },
+    // Full Service Account lifecycle (verified against libs/client/src/service_account.rs):
+    getServiceAccountCredentialStatus: function (id) {
+      return Api._request('GET', '/service_account/' + enc(id) + '/_credential/_status');
+    },
+    generateServiceAccountPassword: function (id) {
+      return Api._request('GET', '/service_account/' + enc(id) + '/_credential/_generate');
+    },
+    serviceAccountIntoPerson: function (id) {
+      return Api._request('POST', '/service_account/' + enc(id) + '/_into_person', null);
+    },
+    getServiceAccountAttr: function (id, attr) {
+      return Api._request('GET', '/service_account/' + enc(id) + '/_attr/' + enc(attr));
+    },
+    addServiceAccountAttr: function (id, attr, values) {
+      return Api._request('POST', '/service_account/' + enc(id) + '/_attr/' + enc(attr), values);
+    },
+    setServiceAccountAttr: function (id, attr, values) {
+      return Api._request('PUT', '/service_account/' + enc(id) + '/_attr/' + enc(attr), values);
+    },
+    purgeServiceAccountAttr: function (id, attr) {
+      return Api._request('DELETE', '/service_account/' + enc(id) + '/_attr/' + enc(attr));
+    },
 
     // ---- Domain ---------------------------------------------------------
     getDomain: function () { return Api._request('GET', '/domain'); },
@@ -454,6 +493,257 @@
     },
     putDomainAttr: function (attr, values) {
       return Api._request('PUT', '/domain/_attr/' + enc(attr), values);
+    },
+
+    // ---- Account sessions (User Auth Tokens) ---------------------------
+    // Verified in server/core/src/https/v1.rs (1.10.5 / 1.11.0 / 1.12.4):
+    //   GET    /v1/account/{id}/_user_auth_token
+    //   DELETE /v1/account/{id}/_user_auth_token/{token_id}
+    listUserAuthTokens: function (id) {
+      return Api._request('GET', '/account/' + enc(id) + '/_user_auth_token');
+    },
+    revokeUserAuthToken: function (id, tokenId) {
+      return Api._request('DELETE', '/account/' + enc(id) + '/_user_auth_token/' + enc(tokenId));
+    },
+
+    // ---- SSH public keys (Person & Service Account) --------------------
+    listPersonSshKeys: function (id) {
+      return Api._request('GET', '/person/' + enc(id) + '/_ssh_pubkeys');
+    },
+    addPersonSshKey: function (id, tag, pubkey) {
+      return Api._request('POST', '/person/' + enc(id) + '/_ssh_pubkeys', [tag, pubkey]);
+    },
+    deletePersonSshKey: function (id, tag) {
+      return Api._request('DELETE', '/person/' + enc(id) + '/_ssh_pubkeys/' + enc(tag));
+    },
+    listServiceAccountSshKeys: function (id) {
+      return Api._request('GET', '/service_account/' + enc(id) + '/_ssh_pubkeys');
+    },
+    addServiceAccountSshKey: function (id, tag, pubkey) {
+      return Api._request('POST', '/service_account/' + enc(id) + '/_ssh_pubkeys', [tag, pubkey]);
+    },
+    deleteServiceAccountSshKey: function (id, tag) {
+      return Api._request('DELETE', '/service_account/' + enc(id) + '/_ssh_pubkeys/' + enc(tag));
+    },
+
+    // ---- POSIX / Unix extensions (Person, Group, Service Account) ------
+    // POST body: AccountUnixExtend { gidnumber: Option<u32>, shell: Option<String> }
+    //            GroupUnixExtend   { gidnumber: Option<u32> }
+    extendPersonUnix: function (id, data) {
+      var body = {};
+      if (data && data.gidnumber != null && data.gidnumber !== '') body.gidnumber = Number(data.gidnumber);
+      if (data && data.shell) body.shell = String(data.shell);
+      return Api._request('POST', '/person/' + enc(id) + '/_unix', body);
+    },
+    extendGroupUnix: function (id, data) {
+      var body = {};
+      if (data && data.gidnumber != null && data.gidnumber !== '') body.gidnumber = Number(data.gidnumber);
+      return Api._request('POST', '/group/' + enc(id) + '/_unix', body);
+    },
+    extendServiceAccountUnix: function (id, data) {
+      var body = {};
+      if (data && data.gidnumber != null && data.gidnumber !== '') body.gidnumber = Number(data.gidnumber);
+      if (data && data.shell) body.shell = String(data.shell);
+      return Api._request('POST', '/service_account/' + enc(id) + '/_unix', body);
+    },
+
+    // ---- Group attribute / Account Policy helpers ----------------------
+    // Verified against libs/client/src/group.rs:
+    //   Enable: POST /v1/group/{id}/_attr/class  body: ["account_policy"]
+    //   Attrs:  credential_type_minimum, authsession_expiry, privilege_expiry,
+    //           auth_password_minimum_length, webauthn_attestation_ca_list,
+    //           limit_search_max_results, limit_search_max_filter_test,
+    //           allow_primary_cred_fallback
+    enableGroupAccountPolicy: function (group) {
+      return Api._request('POST', '/group/' + enc(group) + '/_attr/class', ['account_policy']);
+    },
+    getGroupAttr: function (group, attr) {
+      return Api._request('GET', '/group/' + enc(group) + '/_attr/' + enc(attr));
+    },
+    putGroupAttr: function (group, attr, values) {
+      return Api._request('PUT', '/group/' + enc(group) + '/_attr/' + enc(attr), values);
+    },
+    purgeGroupAttr: function (group, attr) {
+      return Api._request('DELETE', '/group/' + enc(group) + '/_attr/' + enc(attr));
+    },
+    deleteGroupAttr: function (group, attr, values) {
+      return Api._request('DELETE', '/group/' + enc(group) + '/_attr/' + enc(attr), values);
+    },
+
+    // ---- System, Schema, Access Profiles & Sync Accounts ---------------
+    getSystem: function () { return Api._request('GET', '/system'); },
+    getSystemAttr: function (attr) { return Api._request('GET', '/system/_attr/' + enc(attr)); },
+    postSystemAttr: function (attr, values) { return Api._request('POST', '/system/_attr/' + enc(attr), values); },
+    deleteSystemAttr: function (attr, values) { return Api._request('DELETE', '/system/_attr/' + enc(attr), values); },
+    getSchema: function () { return Api._request('GET', '/schema'); },
+    listSchemaAttrs: function () { return Api._request('GET', '/schema/attributetype'); },
+    listSchemaClasses: function () { return Api._request('GET', '/schema/classtype'); },
+    listAccessProfiles: function () { return Api._request('GET', '/access_profile'); },
+    listSyncAccounts: function () { return Api._request('GET', '/sync_account'); },
+    getSyncAccount: function (id) { return Api._request('GET', '/sync_account/' + enc(id)); },
+    createSyncAccount: function (data) {
+      var attrs = { name: data.name };
+      if (data.description) attrs.description = data.description;
+      return Api._request('POST', '/sync_account', Api._entry(attrs));
+    },
+    generateSyncToken: function (id, label) {
+      return Api._request('POST', '/sync_account/' + enc(id) + '/_sync_token', label || 'sync-token');
+    },
+    destroySyncToken: function (id) {
+      return Api._request('DELETE', '/sync_account/' + enc(id) + '/_sync_token');
+    },
+    terminateSyncAccount: function (id) {
+      return Api._request('GET', '/sync_account/' + enc(id) + '/_terminate');
+    },
+
+    // ---- Raw Kanidm directory endpoints (/v1/raw/*) --------------------
+    rawSearch: function (filterObj) { return Api._request('POST', '/raw/search', { filter: filterObj }); },
+    rawCreate: function (payload) { return Api._request('POST', '/raw/create', payload); },
+    rawModify: function (payload) { return Api._request('POST', '/raw/modify', payload); },
+    rawDelete: function (filterObj) { return Api._request('POST', '/raw/delete', { filter: filterObj }); },
+
+    // ---- Self applinks --------------------------------------------------
+    getSelfApplinks: function () { return Api._request('GET', '/self/_applinks'); },
+
+    // ---- OAuth2 claim map join strategy & image upload/delete -----------
+    setOauth2ClaimMapJoin: function (name, claim, joinStrategy) {
+      return Api._request('POST', '/oauth2/' + enc(name) + '/_claimmap/' + enc(claim), joinStrategy);
+    },
+    uploadOauth2Image: function (name, file) {
+      return Api._uploadImage(Api._url('/oauth2/' + enc(name) + '/_image'), file);
+    },
+    deleteOauth2Image: function (name) {
+      return Api._request('DELETE', '/oauth2/' + enc(name) + '/_image');
+    },
+    uploadDomainImage: function (file) {
+      return Api._uploadImage(Api._url('/domain/_image'), file);
+    },
+    deleteDomainImage: function () {
+      return Api._request('DELETE', '/domain/_image');
+    },
+    _uploadImage: async function (url, file) {
+      var headers = { 'Accept': 'application/json' };
+      var u = global.Store && global.Store.user;
+      if (u && u.token) headers['Authorization'] = 'Bearer ' + u.token;
+      var form = new global.FormData();
+      form.append('image', file, file.name || 'logo.png');
+      var res;
+      try {
+        res = await global.fetch(url, { method: 'POST', headers: headers, credentials: 'include', body: form });
+      } catch (e) {
+        throw new ApiError(0, 'Network error uploading image: ' + (e && e.message ? e.message : e), '0', 'POST');
+      }
+      if (res.status === 401) throw new ApiError(401, 'session expired', '401', 'POST');
+      if (!res.ok) {
+        var txt = '';
+        try { txt = await res.text(); } catch (e) {}
+        throw new ApiError(res.status, txt || res.statusText || ('HTTP ' + res.status), String(res.status), 'POST');
+      }
+      return null;
+    },
+
+    // ---- Person: Email credential-reset, RADIUS, Certificates, POSIX PW, Identity Verification
+    sendCredentialResetEmail: function (name, data) {
+      var body = {};
+      if (data && data.ttl != null && data.ttl !== '') body.ttl = Number(data.ttl);
+      if (data && data.email) body.email = String(data.email);
+      return Api._request('POST', '/person/' + enc(name) + '/_credential/_update_intent_send', body);
+    },
+    getPersonRadius: function (name) { return Api._request('GET', '/person/' + enc(name) + '/_radius'); },
+    regeneratePersonRadius: function (name) { return Api._request('POST', '/person/' + enc(name) + '/_radius'); },
+    deletePersonRadius: function (name) { return Api._request('DELETE', '/person/' + enc(name) + '/_radius'); },
+    getPersonRadiusToken: function (name) { return Api._request('GET', '/person/' + enc(name) + '/_radius/_token'); },
+    listPersonCertificates: function (name) { return Api._request('GET', '/person/' + enc(name) + '/_certificate'); },
+    addPersonCertificate: function (name, pemData) {
+      return Api._request('POST', '/person/' + enc(name) + '/_certificate', Api._entry({ certificate: pemData }));
+    },
+    setPersonUnixPassword: function (name, password) {
+      return Api._request('PUT', '/person/' + enc(name) + '/_unix/_credential', { value: String(password) });
+    },
+    deletePersonUnixPassword: function (name) {
+      return Api._request('DELETE', '/person/' + enc(name) + '/_unix/_credential');
+    },
+    identifyUser: function (name, requestObj) {
+      return Api._request('POST', '/person/' + enc(name) + '/_identify_user', requestObj);
+    },
+
+    // ---- Sync accounts finalise/terminate ------------------------------
+    finaliseSyncAccount: function (id) {
+      return Api._request('GET', '/sync_account/' + enc(id) + '/_finalise');
+    },
+
+    // ---- Kanidm v1.12 SCIM endpoints (Features, Messages, Applications & App Passwords)
+    listFeatures: function () { return Api.rawRequest('GET', '/scim/v1/Feature'); },
+    setFeatureEnabled: function (id, enabled) {
+      return Api.rawRequest('POST', '/scim/v1/Feature/' + enc(id) + '/_enable', !!enabled);
+    },
+    listMessages: function () { return Api.rawRequest('GET', '/scim/v1/Message'); },
+    listReadyMessages: function () { return Api.rawRequest('GET', '/scim/v1/Message/_ready'); },
+    resendMessage: function (id) { return Api.rawRequest('POST', '/scim/v1/Message/' + enc(id) + '/_resend', null); },
+    markMessageSent: function (id) { return Api.rawRequest('POST', '/scim/v1/Message/' + enc(id) + '/_sent', null); },
+    sendTestMessage: function (personId) {
+      return Api.rawRequest('GET', '/scim/v1/Person/' + enc(personId) + '/_message/_send_test');
+    },
+    listApplications: function () { return Api.rawRequest('GET', '/scim/v1/Application'); },
+    createApplication: function (data) {
+      return Api.rawRequest('POST', '/scim/v1/Application', {
+        name: data.name,
+        displayname: data.displayname,
+        linked_group: { uuid: data.linkedGroupUuid, value: data.linkedGroupName }
+      });
+    },
+    deleteApplication: function (id) {
+      return Api.rawRequest('DELETE', '/scim/v1/Application/' + enc(id));
+    },
+    createPersonAppPassword: function (personId, applicationUuid, label) {
+      return Api.rawRequest('POST', '/scim/v1/Person/' + enc(personId) + '/Application/_create_password', {
+        applicationUuid: applicationUuid,
+        label: label
+      });
+    },
+    deletePersonAppPassword: function (personId, apppwdUuid) {
+      return Api.rawRequest('DELETE', '/scim/v1/Person/' + enc(personId) + '/Application/' + enc(apppwdUuid));
+    },
+
+    // ---- Generic REST request (used by the Kanidm REST Console) --------
+    rawRequest: function (method, path, body) {
+      var m = String(method || 'GET').toUpperCase();
+      var p = String(path || '');
+      if (p.indexOf('/v1/') === 0) p = p.slice(3);
+      else if (p === '/v1') p = '';
+      if (p.indexOf('/scim/') === 0) {
+        // SCIM lives at the origin root, not under /v1.
+        var origUrl = getConfig().oauthBase() + p;
+        return Api._doAbsoluteRequest(m, origUrl, body);
+      }
+      if (p.charAt(0) !== '/') p = '/' + p;
+      return Api._request(m, p, body);
+    },
+
+    _doAbsoluteRequest: async function (method, fullUrl, body) {
+      var headers = { 'Accept': 'application/json' };
+      var u = global.Store && global.Store.user;
+      var token = u && u.token;
+      if (token) headers['Authorization'] = 'Bearer ' + token;
+      var init = { method: method, headers: headers, credentials: 'include' };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+      }
+      var res;
+      try { res = await global.fetch(fullUrl, init); }
+      catch (e) { throw new ApiError(0, 'Network error contacting ' + fullUrl + ': ' + (e && e.message ? e.message : e), '0', method); }
+      if (res.status === 401) throw new ApiError(401, 'session expired', '401', method);
+      if (res.status === 204) return null;
+      var text = '';
+      try { text = await res.text(); } catch (e) {}
+      var json = null;
+      if (text) { try { json = JSON.parse(text); } catch (e) {} }
+      if (!res.ok) {
+        var msg = (json && (json.message || json.error || json.detail)) || res.statusText || ('HTTP ' + res.status);
+        throw new ApiError(res.status, msg, String(res.status), method);
+      }
+      return json !== null ? json : text;
     }
   };
 

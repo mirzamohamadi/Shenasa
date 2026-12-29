@@ -1,0 +1,40 @@
+# Compose override — adds the OpenTelemetry Collector that ships Kanidm
+# (and Caddy) container logs to Splunk via the HTTP Event Collector.
+#
+# Usage (from the deploy/ directory):
+#   cp splunk/otel-collector-config.yml.example splunk/otel-collector-config.yml
+#   # edit the copy (index/sourcetype to taste)
+#   export SPLUNK_HEC_URL=https://splunk.example.com:8088
+#   export SPLUNK_HEC_TOKEN=<HEC token from your Splunk admin>
+#   docker compose -f docker-compose.yml -f splunk/docker-compose.splunk.yml up -d
+#
+# SECURITY:
+#   * The HEC token is read from the environment (a local .env or your secret
+#     manager) — it is never written into this file or the config file.
+#   * The collector mounts the Docker log directory READ-ONLY and does NOT
+#     mount the Docker socket, so it cannot control the Docker daemon.
+#   * The image is pinned to an exact version — never a drifting tag (such
+#     as the "latest" channel) on an identity server's log path.
+services:
+  otel-collector:
+    # Pinned exact version of the contrib distribution (includes the
+    # splunk_hec and filelog exporters/receivers). Bump deliberately after
+    # reading upstream release notes.
+    image: otel/opentelemetry-collector-contrib:0.163.0
+    container_name: shenasa-otel-collector
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["--config=/etc/otel/otel-collector-config.yml"]
+    environment:
+      SPLUNK_HEC_URL: ${SPLUNK_HEC_URL:?set SPLUNK_HEC_URL (e.g. https://splunk.example.com:8088)}
+      SPLUNK_HEC_TOKEN: ${SPLUNK_HEC_TOKEN:?set SPLUNK_HEC_TOKEN (from Splunk HEC)}
+    volumes:
+      # Read-only Docker JSON log files — the collector ships them to HEC.
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ./splunk/otel-collector-config.yml:/etc/otel/otel-collector-config.yml:ro
+      # Uncomment when the HEC endpoint uses a private CA:
+      # - ./splunk/splunk-ca.pem:/etc/otel/splunk-ca.pem:ro
+    # No published ports: the collector is an outbound shipper only.

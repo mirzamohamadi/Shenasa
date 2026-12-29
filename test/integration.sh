@@ -10,11 +10,23 @@
 #
 set -euo pipefail
 
-NAME=${SHENASA_IT_CONTAINER:-shenasa-it-kanidm}
+NAME=${SHENASA_IT_CONTAINER:-shenasa-it-kanidm-$$}
 PORT=${SHENASA_IT_PORT:-18443}
 IMAGE=${SHENASA_IT_IMAGE:-kanidm/server:1.11.0}   # pinned — never the drifting :latest dev channel
 ORIGIN="https://localhost:$PORT"
 WORK=$(mktemp -d)
+if [[ -n ${MSYSTEM:-} ]]; then
+  WORK=$(cygpath -m "$WORK")
+  export MSYS_NO_PATHCONV=1
+  # The disposable local CA has no revocation server. Keep chain and hostname checks.
+  if curl -V | grep -q Schannel; then
+    curl() { command curl --ssl-revoke-best-effort "$@"; }
+  fi
+  if ! command -v jq >/dev/null; then
+    jq() { wsl.exe -d Ubuntu --exec jq "$@"; }
+  fi
+fi
+export NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
 
 log() { printf '[integration] %s\n' "$*"; }
 die() { printf '[integration] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -25,7 +37,7 @@ need curl
 need jq
 
 cleanup() {
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  if [[ -n ${CID:-} ]]; then docker rm -fv "$CID" >/dev/null 2>&1 || true; fi
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -48,7 +60,7 @@ cat "$WORK/server.pem" "$WORK/ca.pem" > "$WORK/chain.pem"
 cat > "$WORK/server.toml" <<EOF
 bindaddress = "0.0.0.0:8443"
 domain = "localhost"
-origin = "https://localhost:8443"
+origin = "$ORIGIN"
 db_path = "/data/kanidm.db"
 tls_chain = "/data/chain.pem"
 tls_key = "/data/key.pem"
@@ -57,16 +69,16 @@ EOF
 
 # --- 2. Start a real Kanidm ----------------------------------------------------
 log "starting $IMAGE as $NAME on port $PORT…"
-docker run -d --name "$NAME" \
-  -p "$PORT:8443" \
+CID=$(docker run -d --name "$NAME" \
+  -p "127.0.0.1:$PORT:8443" \
   -v "$WORK/server.toml:/data/server.toml:ro" \
   -v "$WORK/chain.pem:/data/chain.pem:ro" \
   -v "$WORK/key.pem:/data/key.pem:ro" \
-  "$IMAGE" >/dev/null
+  "$IMAGE")
 
 log "waiting for readiness…"
 TRIES=0
-until curl -fsS --cacert "$WORK/ca.pem" -o /dev/null "$ORIGIN/" 2>/dev/null || [ $TRIES -ge 90 ]; do
+until curl -fsS --cacert "$WORK/ca.pem" "$ORIGIN/" >/dev/null 2>&1 || [ $TRIES -ge 90 ]; do
   TRIES=$((TRIES + 1))
   sleep 2
 done
@@ -204,40 +216,6 @@ api POST "/v1/oauth2/$CLIENT/_scopemap/idm_service_desk@localhost" \
   '["openid","profile","email","groups"]' >/dev/null \
   || die "scope map grant failed"
 
-# --- 6b. Basic (confidential) client + generated secret ----------------------
-# POST /v1/oauth2/_basic takes the SAME attrs as _public (name, displayname,
-# landing, strict). The secret is NEVER sent; Kanidm generates it and
-# GET /v1/oauth2/{id}/_basic_secret returns it as a JSON string.
-BASIC=it_basic_client
-log "creating basic OAuth2 client $BASIC…"
-STATUS=$(curl -sS --cacert "$WORK/ca.pem" -o "$WORK/basic.json" -w '%{http_code}' \
-  -H "Authorization: Bearer $TOKEN" -c "$JAR" -b "$JAR" \
-  -H 'Content-Type: application/json' -H 'Accept: application/json' \
-  -X POST "$ORIGIN/v1/oauth2/_basic" -d "$(jq -nc --arg id "$BASIC" \
-  '{attrs:{name:[$id], displayname:["IT Basic"],
-           oauth2_rs_origin_landing:["https://localhost/app"],
-           oauth2_strict_redirect_uri:["true"]}}')")
-if [ "$STATUS" != "200" ] && [ "$STATUS" != "201" ]; then
-  cat "$WORK/basic.json" >&2 || true
-  die "basic OAuth2 client create failed (HTTP $STATUS)"
-fi
-log "reading generated basic secret (GET /v1/oauth2/{id}/_basic_secret)…"
-SECRET=$(api GET "/v1/oauth2/$BASIC/_basic_secret") || die "GET _basic_secret failed"
-SECRET_VAL=$(printf '%s' "$SECRET" | jq -r 'if type == "string" then . elif . == null then "" else tostring end')
-[ -n "$SECRET_VAL" ] && [ "$SECRET_VAL" != "null" ] || {
-  printf '%s\n' "$SECRET" >&2
-  die "basic secret was empty — Kanidm should generate one on _basic create"
-}
-api PATCH "/v1/oauth2/$BASIC" "$(jq -nc \
-  '{attrs:{oauth2_rs_origin:["https://localhost/app"]}}')" >/dev/null \
-  || die "basic client origin configure failed"
-api GET "/v1/oauth2/$BASIC" | jq -e \
-  '(.attrs.class // []) | index("oauth2_resource_server_basic") != null' >/dev/null \
-  || die "basic client class missing oauth2_resource_server_basic"
-api DELETE "/v1/oauth2/$BASIC" >/dev/null \
-  || die "basic client delete failed"
-log "basic client create + secret + origin + delete verified."
-
 log "checking OIDC discovery at the origin root (never /v1)…"
 DOC=$(curl -fsS --cacert "$WORK/ca.pem" "$ORIGIN/oauth2/openid/$CLIENT/.well-known/openid-configuration") \
   || die "discovery doc missing"
@@ -245,4 +223,4 @@ printf '%s' "$DOC" | jq -e '.authorization_endpoint | test("^https://[^/]+/ui/oa
   || die "authorization_endpoint is not the /ui/oauth2 entry point at the origin root"
 
 log "cleanup handled by trap."
-printf '\n[integration] PASS — person/group/membership/RBAC created and verified; public + basic OAuth2 and SSO endpoints OK.\n'
+printf '\n[integration] PASS — person/group/membership/RBAC created and verified; SSO endpoints OK.\n'

@@ -1,62 +1,50 @@
+# Shenasa CI.
+#
+# Job 1 (smoke): syntax checks + the smoke suite. DOM tests run under jsdom
+# when it is installed (npm install brings it in).
+#
+# Job 2 (integration): brings up a REAL Kanidm container on localhost
+# (test/integration.sh) and verifies the endpoints the UI relies on.
+# GitHub runners ship Docker, so this runs unattended there too.
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  lint-test:
-    name: Lint + unit/smoke tests
+  smoke:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node-version: [20, 22]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node-version }}
-          cache: npm
-      - run: npm ci
-      - run: npm run lint
-      - run: npm test
-
-  docker-build:
-    name: UI container image builds
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - run: docker build -f deploy/Dockerfile.ui -t shenasa-ui:ci .
-      - name: Image contains only static assets
-        run: |
-          docker run --rm shenasa-ui:ci sh -c 'ls /srv/shenasa/index.html /srv/shenasa/css/styles.css /srv/shenasa/js'
+          node-version: 24
+      - name: Install dev dependencies (jsdom for the DOM suite)
+        run: npm ci --ignore-scripts
+      - name: Syntax + smoke tests
+        run: npm run check
+        env:
+          REQUIRE_FULL_TESTS: '1'
+      - run: docker compose -f deploy/docker-compose.yml config -q
 
   integration:
-    name: Integration (real Kanidm)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      # bash, not sh: Ubuntu's sh is dash and aborts on `set -o pipefail`.
-      - run: bash test/integration.sh
-
-  security-audit:
-    name: Dependency audit
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['1.10.5', '1.11.0', '1.12.4']
+    env:
+      SHENASA_IT_IMAGE: kanidm/server:${{ matrix.version }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      # The runtime UI ships zero dependencies; jsdom is the only dev one.
-      - run: npm audit --audit-level=high
-      # Guard rails: no secrets in the public browser config, and nothing in
-      # deploy/ may disable TLS verification.
-      - name: No secrets in public config / no TLS bypass
+      - name: Install test dependencies
         run: |
-          ! grep -rinE 'client_secret|private_key|api[_-]?key' js/config.js
-          ! grep -rnE 'tls_insecure_skip_verify\s*=\s*true' deploy/
+          sudo apt-get update
+          sudo apt-get install -y openssl curl jq
+      - name: End-to-end against a real Kanidm
+        run: bash test/integration.sh

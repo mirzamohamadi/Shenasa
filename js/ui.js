@@ -103,6 +103,23 @@
       if (e.key === 'Escape' || e.keyCode === 27) {
         e.stopPropagation();
         close();
+        return;
+      }
+      // Basic keyboard focus trap inside the modal (WCAG 2.2 AA dialog).
+      if (e.key === 'Tab' || e.keyCode === 9) {
+        var focusables = modal.querySelectorAll(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (!focusables.length) return;
+        var first = focusables[0];
+        var last = focusables[focusables.length - 1];
+        if (e.shiftKey && doc.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && doc.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     }
     doc.addEventListener('keydown', onKey, true);
@@ -114,7 +131,17 @@
       var focusable = modal.querySelector('input, select, textarea, button:not(.modal-x)');
       (focusable || x).focus();
     }, 0);
-    if (opts.onMount) opts.onMount(modal, close);
+    if (opts.onMount) {
+      try {
+        opts.onMount(modal, close);
+      } catch (e) {
+        // A throwing onMount used to leak BOTH the overlay and the
+        // capture-phase keydown listener for the page lifetime; close
+        // (which removes the listener) and surface the error instead.
+        try { toast(String(e && e.message ? e.message : e), 'error'); } catch (e2) {}
+        close();
+      }
+    }
     return { close: close, el: modal };
   }
 
@@ -176,10 +203,12 @@
           : context === 'domain' ? t('error.403.domain')
           : t('error.403');
         // A read-only (privilege-capable, not yet stepped-up) session is
-        // denied EVERY write before roles are checked — if that's our
-        // state, the roles explanation would send the admin on a wild
-        // goose chase, so lead with the session fix instead.
-        if (global.Store && global.Store.isSignedIn() && !global.Store.canWriteNow()) {
+        // denied EVERY WRITE before roles are checked — if that's our
+        // state on a write (or unknown-method) request, lead with the
+        // step-up fix. On explicit GET/HEAD reads, unlocking writes will
+        // not help, so keep the role explanation.
+        var isReadOnlyErr = !err || !err.method || (err.method !== 'GET' && err.method !== 'HEAD');
+        if (isReadOnlyErr && global.Store && global.Store.isSignedIn() && !global.Store.canWriteNow()) {
           msg = t('error.403.readonly');
         } else if (context === 'groups') msg += ' ' + t('error.403.groups.hint');
         toast((context ? context + ': ' : '') + msg +
@@ -409,8 +438,13 @@
   // ---- Form helpers ---------------------------------------------------------------
   function fieldHtml(opts) {
     // opts: { name, label, type, value, placeholder, required, readonly, help, error, input }
+    // The GENERATED input carries id="f-<name>" inline so the <label for>
+    // always binds (the old input.replace('class="input"', …) heuristic was
+    // a no-op for caller-supplied custom inputs and left the label
+    // dangling). A custom input REPLACES the generated one entirely —
+    // custom inputs must carry the id themselves for the label association.
     var input = opts.input ||
-      '<input class="input" type="' + esc(opts.type || 'text') + '" name="' + esc(opts.name) + '"' +
+      '<input class="input" id="f-' + esc(opts.name) + '" type="' + esc(opts.type || 'text') + '" name="' + esc(opts.name) + '"' +
       ' value="' + esc(opts.value != null ? opts.value : '') + '"' +
       (opts.placeholder ? ' placeholder="' + esc(opts.placeholder) + '"' : '') +
       (opts.required ? ' required aria-required="true"' : '') +
@@ -419,7 +453,7 @@
     return '<div class="field' + (opts.error ? ' field-error' : '') + '">' +
       '<label class="label" for="f-' + esc(opts.name) + '">' + esc(opts.label) +
       (opts.required ? ' <span class="req">*</span>' : '') + '</label>' +
-      input.replace('class="input"', 'class="input" id="f-' + esc(opts.name) + '"') +
+      input +
       (opts.help ? '<div class="help">' + esc(opts.help) + '</div>' : '') +
       (opts.error ? '<div class="error-text">' + esc(opts.error) + '</div>' : '') +
       '</div>';
@@ -434,7 +468,8 @@
     }
     for (var name in errors) {
       if (!Object.prototype.hasOwnProperty.call(errors, name)) continue;
-      var input = modalEl.querySelector('[name="' + name + '"]');
+      var safeName = String(name).replace(/["\\]/g, '\\$&');
+      var input = modalEl.querySelector('[name="' + safeName + '"]');
       if (!input) continue;
       var field = input.closest('.field');
       if (!field) continue;

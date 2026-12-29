@@ -30,13 +30,17 @@ server {
     # --- Mode (2) only: CORS for the exact SPA origin, incl. preflight. ---
     # Never use "*" together with allow-credentials.
     set $cors_origin "";
+    set $cors_creds "";
     if ($http_origin = "https://shenasa.example.com") {
         set $cors_origin $http_origin;
+        set $cors_creds "true";
     }
+    add_header Vary "Origin" always;
     add_header Access-Control-Allow-Origin $cors_origin always;
-    add_header Access-Control-Allow-Credentials "true" always;
+    add_header Access-Control-Allow-Credentials $cors_creds always;
     add_header Access-Control-Allow-Methods "GET, POST, PATCH, PUT, DELETE, OPTIONS" always;
     add_header Access-Control-Allow-Headers "Authorization, Content-Type, Accept" always;
+    add_header Access-Control-Expose-Headers "X-KANIDM-VERSION" always;
     add_header Access-Control-Max-Age "3600" always;
 
     location / {
@@ -75,13 +79,13 @@ server {
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "no-referrer" always;
     add_header Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()" always;
-    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
 
     root /var/www/shenasa;
     index index.html;
 
-    # Mode (1): same-origin proxy for API/OAuth paths — no CORS required.
-    location ~ ^/(v1|oauth2|_session|\.well-known)(/|$) {
+    # Mode (1): same-origin proxy for API/OAuth/UI paths — no CORS required.
+    location ~ ^/(v1|scim/v1|oauth2|ui|_session|\.well-known)(/|$) {
         proxy_pass https://kanidm:8443;
         proxy_http_version 1.1;
         proxy_set_header Host idm.example.com;

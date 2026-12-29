@@ -45,6 +45,14 @@ need jq
 CREATE_OPERATORS=0
 OPERATOR_NAME=""
 OPERATOR_EMAIL=""
+# Kanidm names are validated server-side too, but validating here keeps
+# shell-injected values from being interpolated into URLs/JSON bodies.
+validate_name() { # letters/digits/._- , must start alnum, <=63 chars
+  [[ "$1" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]] || die "invalid name: '$1'"
+}
+validate_email() {
+  [[ "$1" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die "invalid email: '$1'"
+}
 while [ $# -gt 0 ]; do
   case "$1" in
     --operators-group) CREATE_OPERATORS=1; shift ;;
@@ -54,6 +62,9 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument: $1 (try --help)" ;;
   esac
 done
+[ -z "$OPERATORS_GROUP" ] || validate_name "$OPERATORS_GROUP"
+[ -z "$OPERATOR_NAME" ] || validate_name "$OPERATOR_NAME"
+[ -z "$OPERATOR_EMAIL" ] || validate_email "$OPERATOR_EMAIL"
 
 if [ "$CREATE_OPERATORS" = "0" ] && [ -z "$OPERATOR_NAME" ]; then
   log "nothing to do by design (no fake data). Examples:"
@@ -64,6 +75,9 @@ fi
 if [ -n "$OPERATOR_NAME" ]; then CREATE_OPERATORS=1; fi
 
 # --- credentials --------------------------------------------------------------
+# Secrets never appear in argv: the password is piped into jq (no --arg) and
+# the bearer token is passed to curl via -H @file (a 0600 temp file), so no
+# secret is visible in the process list.
 if [ -z "${KANIDM_IDM_ADMIN_PASSWORD:-}" ]; then
   printf 'idm_admin password (from bootstrap.sh output): '
   stty -echo 2>/dev/null || true
@@ -74,24 +88,33 @@ fi
 [ -n "$KANIDM_IDM_ADMIN_PASSWORD" ] || die "no idm_admin password provided"
 
 COOKIE_JAR=$(mktemp)
-trap 'rm -f "$COOKIE_JAR"' EXIT
+umask_bak=$(umask)
+umask 077
+HDR_FILE=$(mktemp)
+umask "$umask_bak"
+trap 'rm -f "$COOKIE_JAR" "$HDR_FILE"' EXIT
+chmod 600 "$COOKIE_JAR" "$HDR_FILE" 2>/dev/null || true
 
 auth_step() {
-  curl -fsS "${CURL_CA[@]}" "${CURL_RESOLVE[@]}" -c "$COOKIE_JAR" -b "$COOKIE_JAR" \
+  # Pass body via stdin (-d @-) so credentials never appear in argv / ps.
+  printf '%s' "$1" | curl -fsS "${CURL_CA[@]}" "${CURL_RESOLVE[@]}" -c "$COOKIE_JAR" -b "$COOKIE_JAR" \
     -H 'Content-Type: application/json' -H 'Accept: application/json' \
-    -X POST "$KANIDM_API_ORIGIN/v1/auth" -d "$1"
+    -X POST "$KANIDM_API_ORIGIN/v1/auth" -d @-
 }
 log "authenticating…"
 auth_step '{"step":{"init":"idm_admin"}}' >/dev/null || die "auth init failed"
 auth_step '{"step":{"begin":"password"}}' >/dev/null || die "auth begin failed"
-LOGIN_JSON=$(jq -nc --arg pw "$KANIDM_IDM_ADMIN_PASSWORD" '{step:{cred:{password:$pw}}}')
+# jq -Rs reads the raw password from stdin and emits it JSON-escaped — the
+# secret stays out of argv and out of the process list.
+LOGIN_JSON=$(printf '%s' "$KANIDM_IDM_ADMIN_PASSWORD" | jq -Rs '{step:{cred:{password:.}}}')
 LOGIN_RESP=$(auth_step "$LOGIN_JSON") || die "auth cred step failed"
 TOKEN=$(printf '%s' "$LOGIN_RESP" | jq -r '.state.success // .token // .jwt // empty')
 [ -n "$TOKEN" ] || die "no session token returned"
+printf 'Authorization: Bearer %s\n' "$TOKEN" > "$HDR_FILE"
 
 api() { # method path [json] -- tolerates 409 Conflict (idempotent creates)
   local method=$1 path=$2 body=${3:-}
-  local args=(curl -sS "${CURL_CA[@]}" "${CURL_RESOLVE[@]}" -H "Authorization: Bearer $TOKEN" -c "$COOKIE_JAR" -b "$COOKIE_JAR"
+  local args=(curl -sS "${CURL_CA[@]}" "${CURL_RESOLVE[@]}" -H @"$HDR_FILE" -c "$COOKIE_JAR" -b "$COOKIE_JAR"
     -H 'Content-Type: application/json' -H 'Accept: application/json' -X "$method")
   if [ -n "$body" ]; then
     "${args[@]}" "$KANIDM_API_ORIGIN$path" -d "$body"
@@ -107,8 +130,10 @@ add_member() { # group member
 
 if [ "$CREATE_OPERATORS" = "1" ]; then
   log "creating operators group '$OPERATORS_GROUP'…"
+  # Kanidm groups do not allow a writable displayname attribute (dl14/dl15
+  # idm_acp_group_manage) — use description instead.
   api POST /v1/group "$(jq -nc --arg n "$OPERATORS_GROUP" \
-    '{attrs:{name:[$n], displayname:["Shenasa operators"]}}')" >/dev/null || true
+    '{attrs:{name:[$n], description:["Shenasa operators"]}}')" >/dev/null || true
   # Delegate the two UI roles Kanidm manages by group membership.
   log "granting idm_people_admins + idm_group_admins to '$OPERATORS_GROUP'…"
   api POST "/v1/group/idm_people_admins/_attr/member" \
@@ -135,7 +160,7 @@ fi
 log "verification:"
 ENTRY=$(api GET "/v1/group/$OPERATORS_GROUP" 2>/dev/null || true)
 if printf '%s' "$ENTRY" | jq -e '.attrs.name[0]' >/dev/null 2>&1; then
-  printf '%s' "$ENTRY" | jq -r '.attrs | {name: .name[0], displayname: .displayname[0], member: (.member // [])}'
+  printf '%s' "$ENTRY" | jq -r '.attrs | {name: .name[0], description: (.description[0] // null), member: (.member // [])}'
   log "OK: group exists on the server."
 else
   log "WARNING: could not read back '$OPERATORS_GROUP' — verify manually."
